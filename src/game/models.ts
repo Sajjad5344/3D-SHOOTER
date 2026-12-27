@@ -11,7 +11,7 @@ import * as THREE from "three";
 import { WEAPONS } from "./config";
 import { Merger } from "./geo";
 import { brass, gunmetal, gunmetalDark, gunWood, polymer, tinted } from "./materials";
-import { burlapTex, cloneTex } from "./textures";
+import { burlapTex, cloneTex, corduraTex, leatherTex, skinTex } from "./textures";
 
 /* ------------------------------------------------------------------ *
  * small material helpers (cached, shared between every instance)
@@ -91,6 +91,29 @@ class GunBuilder {
     return this;
   }
 
+  /**
+   * Socket-head screw / rivet: a tiny cylinder that sits proud of the surface.
+   * A handful of these per weapon is what makes a receiver read as machined and
+   * bolted rather than moulded in one piece.
+   */
+  screw(r: number, x: number, y: number, z: number, axis: "x" | "y" | "z" = "y", mat: THREE.Material = steel()) {
+    this.cyl(r, r * 1.1, mat, x, y, z, 6, axis);
+    return this;
+  }
+
+  /** line of fasteners along the side of a receiver */
+  screws(n: number, r: number, x: number, y: number, z: number, step: number) {
+    for (let i = 0; i < n; i++) this.screw(r, x, y, z + i * step, "x");
+    return this;
+  }
+
+  /** a loaded round sitting at the top of a magazine */
+  topRound(x: number, y: number, z: number, r = 0.0055, len = 0.032) {
+    this.cyl(r, len, brassMat(), x, y, z, 8);
+    this.cyl(r * 0.86, 0.012, brassMat(), x, y, z - len / 2 - 0.004, 8, "z", r * 0.4);
+    return this;
+  }
+
   finish(): THREE.Group {
     const g = this.m.finish(new THREE.Group(), true, false);
     g.userData.muzzle = this.muzzle;
@@ -105,6 +128,7 @@ class GunBuilder {
 
 function buildPistol(id: "glock" | "usp" | "deagle") {
   const b = new GunBuilder();
+  b.sight = { x: 0, y: 0.07, z: 0.02 };
   const big = id === "deagle" ? 1.3 : 1;
   const bodyMat = id === "deagle" ? steelDark() : poly();
   const slideMat = id === "deagle" ? steel() : steelDark();
@@ -145,6 +169,16 @@ function buildPistol(id: "glock" | "usp" | "deagle") {
   // hammer / back plate
   b.box(0.02, 0.018, 0.012, steel(), 0, 0.05, 0.045, 0.2, 0, 0);
 
+  // ---- manufacturing detail: controls, fasteners, grip texture
+  b.screws(2, 0.0032, -0.016, 0.008, -0.03 * big, 0.045);
+  b.box(0.007, 0.009, 0.028, steel(), 0.0155, 0.004, 0.022 * big, 0, 0, 0, 9);      // slide stop
+  b.box(0.006, 0.011, 0.011, steelDark(), 0.0155, 0.02, 0.048 * big, 0, 0, 0, 9);   // takedown lever
+  b.cyl(0.0048, 0.007, steelDark(), 0.0155, 0.01, 0.024, 8, "x");                    // mag release
+  b.box(0.004, 0.006, 0.026, steelDark(), 0.0155, 0.052, -0.055 * big, 0, 0, 0, 9);  // extractor
+  b.box(0.003, 0.005, 0.005, steel(), 0.012, 0.062, -0.128 * big);                    // front sight dot
+  for (const sx of [-1, 1]) b.box(0.003, 0.004, 0.004, steel(), sx * 0.006, 0.071, 0.028 * big); // rear dots
+  for (let i = 0; i < 6; i++) b.box(0.0305, 0.005, 0.005, poly(), 0, -0.028 - i * 0.015, 0.048, -0.24, 0, 0, 12);
+  b.box(0.027, 0.007, 0.052, steelDark(), 0, -0.119 * big, 0.036, -0.24, 0, 0, 9);   // mag floorplate
   let muzzle = -0.19 * big;
   if (id === "usp") {
     // suppressor
@@ -164,7 +198,7 @@ function buildPistol(id: "glock" | "usp" | "deagle") {
 
 function buildUzi() {
   const b = new GunBuilder();
-  b.sight = { x: 0, y: 0.07, z: -0.02 };
+  b.sight = { x: 0, y: 0.075, z: 0.02 };
   const body = tintedSteel(0x3a3d42);
   // receiver
   b.box(0.07, 0.085, 0.3, body, 0, 0.01, -0.06, 0, 0, 0, 2);
@@ -190,13 +224,24 @@ function buildUzi() {
   b.box(0.06, 0.05, 0.014, steelDark(), 0, 0.02, 0.245, 0, 0, 0, 3);
   // sling loop
   b.box(0.006, 0.03, 0.006, steel(), -0.036, -0.02, 0.05);
+  // ---- stamped receiver detail: ribs, latches, fasteners
+  for (const sx of [-1, 1]) {
+    b.box(0.004, 0.012, 0.2, steelDark(), sx * 0.026, 0.02, -0.05, 0, 0, 0, 8);
+    b.box(0.004, 0.008, 0.18, steelDark(), sx * 0.026, -0.012, -0.04, 0, 0, 0, 8);
+  }
+  b.box(0.03, 0.008, 0.026, steel(), 0, 0.05, 0.055, 0, 0, 0, 9);               // top cover latch
+  b.box(0.012, 0.014, 0.03, steelDark(), 0, 0.056, -0.02, 0, 0, 0, 9);          // charging handle
+  b.screws(2, 0.0032, 0.026, 0.024, 0.06, 0.05);
+  b.box(0.032, 0.008, 0.048, steelDark(), 0, -0.245, -0.02, 0, 0, 0, 9);        // mag baseplate
+  b.box(0.02, 0.008, 0.02, steel(), 0.018, 0.03, 0.055, 0, 0, 0, 10);           // selector
+  for (let i = 0; i < 4; i++) b.box(0.0385, 0.005, 0.006, poly(), 0, -0.07 - i * 0.02, 0.05, -0.14, 0, 0, 12);
   b.muzzle = -0.375;
   return b.finish();
 }
 
 function buildMp5() {
   const b = new GunBuilder();
-  b.sight = { x: 0, y: 0.075, z: 0.02 };
+  b.sight = { x: 0, y: 0.06, z: 0.02 };
   const body = tintedSteel(0x25282c);
   // receiver
   b.box(0.062, 0.08, 0.36, body, 0, 0.01, -0.02, 0, 0, 0, 2);
@@ -224,13 +269,22 @@ function buildMp5() {
   b.box(0.045, 0.1, 0.02, steelDark(), 0, 0.02, 0.28, 0, 0, 0, 3);
   // sling loops
   b.box(0.006, 0.026, 0.006, steel(), -0.034, -0.03, 0.06);
+  // ---- trigger group, selector, fasteners and magazine detail
+  b.box(0.052, 0.03, 0.045, poly(), 0, -0.045, 0.03, 0, 0, 0, 3);               // trigger housing
+  b.cyl(0.008, 0.012, steelDark(), 0.03, -0.04, 0.035, 8, "x");                 // selector switch
+  b.box(0.014, 0.008, 0.024, steelDark(), 0.032, -0.038, 0.02, 0, 0, 0, 10);    // selector lever
+  b.box(0.03, 0.01, 0.028, steelDark(), 0, -0.13, -0.16, 0, 0, 0, 9);           // magwell lip
+  for (let i = 0; i < 3; i++) b.box(0.032, 0.005, 0.012, steelDark(), 0, -0.1 - i * 0.04, -0.172, 0.32, 0, 0, 10);
+  b.box(0.03, 0.008, 0.046, steelDark(), 0, -0.245, -0.19, 0.62, 0, 0, 9);      // mag floorplate
+  b.screws(2, 0.0032, 0.033, 0.006, -0.22, 0.05);
+  b.box(0.05, 0.008, 0.03, steelDark(), 0, 0.045, -0.335, 0, 0, 0, 10);         // handguard rail stub
   b.muzzle = -0.5;
   return b.finish();
 }
 
 function buildP90() {
   const b = new GunBuilder();
-  b.sight = { x: 0, y: 0.06, z: 0.02 };
+  b.sight = { x: 0, y: 0.09, z: 0.0 };
   const shell = olivePoly(0x5b6b4a);
   // main shell: bullpup profile
   b.box(0.075, 0.11, 0.42, shell, 0, 0.005, -0.02, 0, 0, 0, 2);
@@ -255,13 +309,21 @@ function buildP90() {
   b.box(0.008, 0.024, 0.012, steel(), 0, -0.03, 0.035, 0.2, 0, 0);
   // sling
   b.box(0.008, 0.03, 0.008, steel(), 0.036, 0.04, 0.06);
+  // ---- P90: translucent magazine on top, finger grooves, fasteners
+  b.box(0.05, 0.018, 0.34, olivePoly(0x6f7f5c), 0, 0.088, 0.02, 0, 0, 0, 2.2);
+  for (let i = 0; i < 7; i++) b.box(0.012, 0.02, 0.008, olivePoly(0x8a9a74), -0.016, 0.088, 0.14 - i * 0.05, 0, 0, 0, 8);
+  b.box(0.02, 0.006, 0.05, steelDark(), 0, 0.012, 0.2, 0, 0, 0, 10);            // butt plate
+  for (let i = 0; i < 3; i++) b.box(0.042, 0.006, 0.006, shell, 0, -0.045 - i * 0.016, 0.12, 0, 0, 0, 12);
+  b.screws(2, 0.003, 0.036, 0.02, -0.05, 0.07);
+  b.box(0.006, 0.03, 0.02, steelDark(), 0.038, 0.01, -0.12, 0, 0, 0, 10);       // charging handle
+  b.cyl(0.004, 0.012, steel(), 0, 0.13, -0.02, 8, "y");                          // optic turret
   b.muzzle = -0.32;
   return b.finish();
 }
 
 function buildAk47() {
   const b = new GunBuilder();
-  b.sight = { x: 0, y: 0.08, z: 0.0 };
+  b.sight = { x: 0, y: 0.075, z: -0.09 };
   const body = steelDark();
   // receiver
   b.box(0.06, 0.08, 0.3, body, 0, 0.01, 0.02, 0, 0, 0, 2);
@@ -300,13 +362,25 @@ function buildAk47() {
   b.box(0.03, 0.008, 0.06, body, 0, -0.03, 0.05);
   // sling mount
   b.box(0.006, 0.028, 0.006, steel(), -0.03, -0.02, 0.15);
+  // ---- AK detail: receiver rivets, selector, magazine base, cleaning rod
+  b.screws(3, 0.0035, 0.032, 0.008, -0.06, 0.045);
+  b.screws(2, 0.003, -0.032, 0.012, -0.02, 0.05);
+  b.box(0.008, 0.012, 0.13, steelDark(), 0.032, 0.03, 0.0, 0, 0, 0, 9);         // safety selector
+  b.box(0.014, 0.01, 0.02, steelDark(), 0.033, 0.006, -0.02, 0, 0, 0, 10);      // charging handle
+  b.box(0.034, 0.01, 0.08, steelDark(), 0, -0.29, -0.16, 0.78, 0, 0, 9);        // mag floorplate
+  b.topRound(0, -0.05, -0.075, 0.0058, 0.03);
+  b.cyl(0.004, 0.3, steel(), 0, -0.012, -0.42, 6);                               // cleaning rod
+  b.box(0.014, 0.016, 0.03, steel(), 0, 0.02, -0.5, 0, 0, 0, 10);               // gas block front
+  for (const sy of [0.055, 0.075]) b.box(0.056, 0.005, 0.19, steelDark(), 0, sy, -0.24, 0, 0, 0, 8);
+  b.box(0.01, 0.02, 0.01, steel(), 0.03, -0.02, 0.34);                           // sling loop
+  b.box(0.008, 0.024, 0.008, steel(), -0.028, 0.06, -0.5);                       // front sling loop
   b.muzzle = -0.67;
   return b.finish();
 }
 
 function buildM4a1() {
   const b = new GunBuilder();
-  b.sight = { x: 0, y: 0.075, z: -0.09 };
+  b.sight = { x: 0, y: 0.09, z: 0.04 };
   const body = steelDark();
   const polyMat = poly();
   // upper + lower receiver
@@ -348,13 +422,29 @@ function buildM4a1() {
   b.cyl(0.008, 0.03, body, 0.03, 0.04, 0.02, 8, "x");
   // sling
   b.box(0.006, 0.028, 0.006, steel(), -0.03, -0.01, 0.1);
+  // ---- AR detail: forward assist, deflector, dust cover, charging handle,
+  //      buffer tube and collapsible stock, magazine floorplate, fasteners
+  b.cyl(0.009, 0.02, steelDark(), 0.026, 0.045, 0.06, 8, "x");                  // forward assist
+  b.box(0.012, 0.016, 0.02, steelDark(), 0.03, 0.05, 0.03, 0, 0.3, 0, 9);      // brass deflector
+  b.box(0.006, 0.016, 0.05, steel(), 0.027, 0.03, -0.02, 0, 0, 0, 10);         // dust cover
+  b.box(0.03, 0.014, 0.05, steelDark(), 0, 0.058, 0.115, 0, 0, 0, 9);          // charging handle
+  b.cyl(0.016, 0.13, steelDark(), 0, 0.03, 0.19, 10);                           // buffer tube
+  b.box(0.05, 0.075, 0.14, poly(), 0, 0.02, 0.24, 0, 0, 0, 3);                  // stock
+  for (let i = 0; i < 4; i++) b.box(0.052, 0.008, 0.012, polyMat, 0, 0.05 - i * 0.016, 0.29, 0, 0, 0, 12);
+  b.box(0.054, 0.08, 0.02, poly(), 0, 0.018, 0.312, 0, 0, 0, 4);                // buttpad
+  b.box(0.052, 0.012, 0.01, steelDark(), 0, 0.0, 0.05, 0, 0, 0, 10);            // mag release
+  b.box(0.022, 0.012, 0.014, steelDark(), -0.028, 0.012, 0.02, 0, 0, 0, 10);    // bolt catch
+  b.screws(2, 0.003, -0.026, 0.012, -0.16, 0.055);
+  for (let i = 0; i < 3; i++) b.box(0.05, 0.005, 0.02, polyMat, 0, -0.06 - i * 0.03, 0.02 - i * 0.012, 0.2 + i * 0.1, 0, 0, 12);
+  b.topRound(0, 0.03, -0.02, 0.0055, 0.03);
+  b.box(0.012, 0.02, 0.012, steel(), -0.03, 0.01, -0.3);                        // QD sling mount
   b.muzzle = -0.62;
   return b.finish();
 }
 
 function buildAug() {
   const b = new GunBuilder();
-  b.sight = { x: 0, y: 0.09, z: 0.04 };
+  b.sight = { x: 0, y: 0.085, z: 0.0 };
   const shell = olivePoly(0x4d5d3a);
   // bullpup body
   b.box(0.07, 0.1, 0.52, shell, 0, 0.0, 0.08, 0, 0, 0, 2);
@@ -380,59 +470,130 @@ function buildAug() {
   b.box(0.05, 0.11, 0.03, steelDark(), 0, -0.005, 0.35, 0, 0, 0, 3);
   // sling
   b.box(0.008, 0.028, 0.008, steel(), 0.035, 0.02, 0.12);
+  // ---- AUG detail: optic turrets, trigger safety, magazine, foregrip, bolts
+  b.cyl(0.012, 0.02, steelDark(), 0.0, 0.115, 0.0, 8, "y");                      // elevation turret
+  b.cyl(0.012, 0.02, steelDark(), 0.028, 0.085, 0.0, 8, "x");                    // windage turret
+  b.box(0.05, 0.012, 0.05, shell, 0, -0.03, 0.06, 0, 0, 0, 6);                  // trigger housing
+  b.box(0.012, 0.02, 0.03, steel(), 0, -0.045, 0.05, 0.2, 0, 0, 10);             // trigger
+  b.box(0.006, 0.026, 0.012, steel(), 0, -0.04, 0.055, 0.2, 0, 0, 10);           // trigger safety blade
+  b.box(0.045, 0.09, 0.05, shell, 0, -0.1, 0.17, 0, 0, 0, 4);                   // magazine
+  for (let i = 0; i < 3; i++) b.box(0.046, 0.005, 0.052, shell, 0, -0.07 - i * 0.03, 0.17, 0, 0, 0, 12);
+  b.box(0.03, 0.05, 0.024, shell, 0, -0.06, -0.19, 0, 0, 0, 6);                 // folding foregrip
+  b.box(0.008, 0.03, 0.03, steelDark(), -0.036, 0.02, -0.05, 0, 0, 0, 10);       // charging handle
+  b.screws(2, 0.003, 0.036, 0.03, -0.02, 0.06);
+  b.box(0.01, 0.02, 0.01, steel(), 0.038, 0.0, 0.2);                             // sling point
   b.muzzle = -0.47;
   return b.finish();
 }
 
 function buildSniper(id: "scout" | "awp" | "g3sg1") {
   const b = new GunBuilder();
-  b.sight = { x: 0, y: 0.085, z: 0.0 };
-  const big = id === "awp" ? 1.12 : 1;
-  const shellColor = id === "awp" ? 0x2f5d3a : id === "scout" ? 0x6d7456 : 0x44403a;
+  b.sight = { x: 0, y: 0.1, z: -0.03 };
+  const awp = id === "awp", scout = id === "scout", dmr = id === "g3sg1";
+  const big = awp ? 1.12 : 1;
+  const shellColor = awp ? 0x2f5d3a : scout ? 0x6d7456 : 0x44403a;
   const shell = olivePoly(shellColor);
   const body = steelDark();
 
+  /* --- proportions: a long bull-barrelled magnum, a slim forward-scout
+         carbine and a squad DMR all read differently at a glance --- */
+  const recLen = dmr ? 0.54 : 0.44 * big;
+  const barrelLen = scout ? 0.46 : dmr ? 0.54 : 0.55 * big;
+  const barrelZ = -(0.14 + barrelLen / 2);
+  const muzzleZ = barrelZ - barrelLen / 2;
+  const barrelR = scout ? 0.011 : dmr ? 0.0135 : 0.016 * big;
+
   // receiver + stock
-  b.box(0.056, 0.075, 0.44 * big, body, 0, 0.015, 0.04, 0, 0, 0, 2);
-  b.box(0.06, 0.09, 0.26 * big, shell, 0, -0.015, 0.3 * big, 0, 0, 0, 2.4);
-  // cheek riser
-  b.box(0.05, 0.03, 0.16, shell, 0, 0.055, 0.28 * big, 0, 0, 0, 3);
-  // butt pad
-  b.box(0.05, 0.11, 0.025, steelDark(), 0, -0.01, 0.44 * big, 0, 0, 0, 3);
-  // long barrel
-  b.cyl(0.015 * big, 0.55 * big, steel(), 0, 0.02, -0.4 * big);
-  b.cyl(0.021 * big, 0.06, body, 0, 0.02, -0.68 * big);
-  // muzzle device
-  b.cyl(0.019, 0.05, steelDark(), 0, 0.02, -0.72 * big);
-  // scope
-  const scopeLen = 0.34;
-  b.cyl(0.021, scopeLen, steelDark(), 0, 0.1, -0.03);
-  b.cyl(0.03, 0.06, steelDark(), 0, 0.1, -0.2);
-  b.cyl(0.028, 0.05, steelDark(), 0, 0.1, 0.14);
-  b.cyl(0.022, 0.008, steel(), 0, 0.1, -0.232);
-  b.cyl(0.024, 0.006, steel(), 0, 0.1, 0.168);
-  // scope rings
-  for (const z of [-0.13, 0.08]) {
-    b.box(0.03, 0.05, 0.016, body, 0, 0.075, z);
+  b.box(0.056, 0.075, recLen, body, 0, 0.015, 0.04, 0, 0, 0, 2);
+  b.box(dmr ? 0.058 : 0.06, 0.09, dmr ? 0.3 : 0.26 * big, shell, 0, -0.015, dmr ? 0.34 : 0.3 * big, 0, 0, 0, 2.4);
+  if (dmr) {
+    // straight-line DMR stock: wrist + raised comb + adjustable rear plate
+    b.box(0.05, 0.055, 0.14, shell, 0, 0.012, 0.16, 0, 0, 0, 2.4);
+    b.box(0.05, 0.022, 0.15, body, 0, 0.062, 0.28, 0, 0, 0, 3);       // comb rail
+    b.box(0.052, 0.03, 0.02, steelDark(), 0, 0.005, 0.49, 0, 0, 0, 3); // spacer plate
+  } else if (scout) {
+    // slim straight comb, open pistol grip
+    b.box(0.048, 0.02, 0.13, shell, 0, 0.055, 0.26, 0, 0, 0, 3);
+  } else {
+    // AWP thumbhole: material bridge behind the grip
+    b.box(0.044, 0.03, 0.1, shell, 0, -0.005, 0.2, 0.18, 0, 0, 2.6);
   }
-  // bolt handle
-  b.cyl(0.008, 0.06, steel(), 0.04, 0.03, 0.06, 8, "x");
-  b.sphere(0.014, steel(), 0.07, 0.03, 0.06);
-  // mag
-  b.box(0.03, 0.09, 0.06, body, 0, -0.075, -0.05, 0.06, 0, 0, 3);
-  // grip + trigger
+  // butt pad
+  b.box(0.05, scout ? 0.095 : 0.11, 0.025, steelDark(), 0, -0.01, (dmr ? 0.5 : 0.44 * big), 0, 0, 0, 3);
+
+  // barrel: chamber step, main tube, muzzle device
+  b.cyl(barrelR * 1.55, 0.13, body, 0, 0.02, -0.15);                  // chamber
+  b.cyl(barrelR, barrelLen, steel(), 0, 0.02, barrelZ);
+  if (awp) {
+    for (let i = 0; i < 3; i++)                                        // flutes
+      b.box(0.008, 0.004, barrelLen * 0.8, steelDark(), 0, 0.008 + (i - 1) * 0.011, barrelZ, 0, 0, 0, 10);
+    b.cyl(0.021 * big, 0.06, body, 0, 0.02, muzzleZ + 0.02);           // brake body
+    for (let i = 0; i < 2; i++) b.box(0.036, 0.007, 0.012, steelDark(), 0, 0.02, muzzleZ + 0.005 + i * 0.018);
+  } else if (scout) {
+    b.cyl(0.013, 0.014, steel(), 0, 0.02, muzzleZ + 0.004);            // target crown
+  } else {
+    b.cyl(0.017, 0.06, steelDark(), 0, 0.02, muzzleZ + 0.02);          // flash hider
+    for (let i = 0; i < 3; i++) b.box(0.028, 0.005, 0.008, steel(), 0, 0.02, muzzleZ + 0.008 + i * 0.016);
+    // vented handguard over the barrel
+    b.box(0.05, 0.045, 0.22, body, 0, 0.0, -0.24, 0, 0, 0, 3);
+    for (let i = 0; i < 4; i++) b.box(0.052, 0.008, 0.016, steelDark(), 0, 0.0, -0.16 - i * 0.05);
+  }
+
+  // optic: long forward scout scope vs. conventional receiver scope
+  const scZ = scout ? -0.16 : -0.03;
+  const scopeLen = scout ? 0.3 : 0.34;
+  b.cyl(0.021, scopeLen, steelDark(), 0, 0.1, scZ);
+  b.cyl(0.03, 0.06, steelDark(), 0, 0.1, scZ - scopeLen / 2 + 0.02);
+  b.cyl(0.028, 0.05, steelDark(), 0, 0.1, scZ + scopeLen / 2 - 0.02);
+  b.cyl(0.022, 0.008, steel(), 0, 0.1, scZ - scopeLen / 2 + 0.002);
+  b.cyl(0.024, 0.006, steel(), 0, 0.1, scZ + scopeLen / 2 - 0.004);
+  b.cyl(0.014, 0.022, steelDark(), 0, 0.1 + 0.028, scZ, 8, "y");        // elevation turret
+  b.cyl(0.014, 0.022, steelDark(), 0.03, 0.1, scZ, 8, "x");             // windage turret
+  for (const z of [scZ - 0.1, scZ + 0.08]) b.box(0.03, 0.05, 0.016, body, 0, 0.075, z);
+  if (dmr) b.box(0.012, 0.03, 0.24, body, 0.033, 0.05, 0.02);            // side rail
+
+  // bolt / charging handle
+  if (dmr) {
+    b.cyl(0.007, 0.05, steel(), -0.036, 0.03, 0.055, 8, "x");            // left-side handle
+    b.box(0.012, 0.012, 0.03, steelDark(), -0.062, 0.03, 0.07);
+  } else {
+    b.cyl(0.008, scout ? 0.05 : 0.06, steel(), 0.04, 0.03, 0.06, 8, "x");
+    b.sphere(0.014, steel(), scout ? 0.066 : 0.07, 0.03, 0.06);
+  }
+
+  // magazine: internal box (scout), 5-round stub (AWP), 20-round curved (DMR)
+  if (scout) {
+    b.box(0.03, 0.06, 0.05, body, 0, -0.055, -0.02, 0, 0, 0, 3);
+  } else if (dmr) {
+    b.box(0.034, 0.14, 0.07, body, 0, -0.09, -0.06, 0.12, 0, 0, 3);
+    for (let i = 0; i < 3; i++) b.box(0.036, 0.006, 0.07, steelDark(), 0, -0.05 - i * 0.04, -0.06 + i * 0.005, 0.12);
+  } else {
+    b.box(0.032, 0.09, 0.062, body, 0, -0.075, -0.03, 0.06, 0, 0, 3);
+    b.box(0.034, 0.008, 0.058, steelDark(), 0, -0.121, -0.028);
+  }
+
+  // grip, trigger group, bipod, sling
   b.box(0.038, 0.12, 0.05, shell, 0, -0.075, 0.1, -0.24, 0, 0, 2.8);
-  b.box(0.008, 0.028, 0.012, steel(), 0, -0.02, 0.06, 0.2, 0, 0);
-  b.box(0.028, 0.006, 0.05, body, 0, -0.035, 0.055);
-  // bipod stubs / rail
-  b.box(0.03, 0.014, 0.12, body, 0, -0.03, -0.24, 0, 0, 0, 3);
-  b.muzzle = (-0.72 * big) - 0.02;
+  b.box(0.03, 0.01, 0.06, steel(), 0, -0.045, 0.02, 0, 0, 0, 9);       // trigger guard
+  b.box(0.008, 0.024, 0.012, steel(), 0, -0.032, 0.012, 0.2, 0, 0, 10); // trigger
+  if (scout) {
+    // folded bipod under the fore-end + mag in the stock
+    for (const sx of [-1, 1]) b.box(0.01, 0.05, 0.014, steelDark(), sx * 0.02, -0.04, -0.3, 0, 0, sx * 0.35);
+    b.box(0.036, 0.008, 0.03, steel(), 0, -0.05, -0.28);
+    b.box(0.026, 0.008, 0.05, steelDark(), 0, -0.06, 0.28);             // spare mag slot
+  } else {
+    b.box(0.016, 0.016, 0.016, steel(), 0, -0.03, -0.42);               // bipod stud
+  }
+  b.box(0.012, 0.024, 0.012, steel(), 0, -0.02, 0.26);                  // sling swivel
+  b.screws(2, 0.0032, 0.028, 0.01, 0.03, 0.06);
+  b.topRound(0, 0.045, -0.11, 0.0055, 0.03);
+  b.muzzle = muzzleZ - 0.02;
   return b.finish();
 }
 
 function buildKnife(id: "knife" | "karambit" | "katana") {
   const b = new GunBuilder();
-  b.sight = { x: 0, y: 0.1, z: -0.03 };
+  b.sight = { x: 0, y: 0.06, z: 0.02 };
   if (id === "katana") {
     const bladeMat = steel();
     // blade with a subtle spine bevel
@@ -634,18 +795,63 @@ const pantsMat = () =>
     });
   });
 
+/** nylon webbing / pouches / carriers — real ripstop weave with a normal map */
 const gearMat = () =>
-  once("gear", () => new THREE.MeshStandardMaterial({ color: 0x24261f, roughness: 0.82, metalness: 0.08 }));
+  once("gear", () => {
+    const m = corduraTex();
+    return new THREE.MeshPhysicalMaterial({
+      map: cloneTex(m.map, 2, 2),
+      normalMap: cloneTex(m.normalMap, 2, 2),
+      roughnessMap: cloneTex(m.rm, 2, 2),
+      metalnessMap: cloneTex(m.rm, 2, 2),
+      color: 0x5a6049,
+      roughness: 1,
+      metalness: 0.02,
+      sheen: 0.35,
+      sheenRoughness: 0.8,
+      sheenColor: new THREE.Color(0xbfc4c2),
+      envMapIntensity: 0.9,
+    });
+  });
 
-/** organic surface: soft specular lobe + a warm sheen stand-in for subsurface */
+/** pebbled leather: gloves, boots, holsters */
+const leatherMat = () =>
+  once("leather", () => {
+    const m = leatherTex();
+    return new THREE.MeshPhysicalMaterial({
+      map: cloneTex(m.map, 2, 2),
+      normalMap: cloneTex(m.normalMap, 2, 2),
+      roughnessMap: cloneTex(m.rm, 2, 2),
+      metalnessMap: cloneTex(m.rm, 2, 2),
+      color: 0x574439,
+      roughness: 1,
+      metalness: 0.04,
+      sheen: 0.2,
+      sheenRoughness: 0.55,
+      sheenColor: new THREE.Color(0xd9c3a4),
+      envMapIntensity: 1.0,
+    });
+  });
+
+/** organic surface: pore normal map + a warm sheen stand-in for subsurface */
 const skinMat = () =>
-  once("skin", () =>
-    new THREE.MeshPhysicalMaterial({
-      color: 0xc79b73, roughness: 0.62, metalness: 0,
-      sheen: 0.3, sheenRoughness: 0.7, sheenColor: new THREE.Color(0xff9c78),
-      specularIntensity: 0.7, ior: 1.4,
-    }),
-  );
+  once("skin", () => {
+    const m = skinTex();
+    return new THREE.MeshPhysicalMaterial({
+      map: cloneTex(m.map, 1.6, 1.6),
+      normalMap: cloneTex(m.normalMap, 1.6, 1.6),
+      roughnessMap: cloneTex(m.rm, 1.6, 1.6),
+      color: 0xd8ab86,
+      roughness: 1,
+      metalness: 0,
+      sheen: 0.32,
+      sheenRoughness: 0.68,
+      sheenColor: new THREE.Color(0xff9c78),
+      specularIntensity: 0.65,
+      ior: 1.4,
+      envMapIntensity: 0.85,
+    });
+  });
 
 /** smoked goggle lens: smooth dielectric over metal so it mirrors the sky */
 const visorMat = () =>
@@ -656,88 +862,204 @@ const visorMat = () =>
     }),
   );
 
+/**
+ * Tactical operator. Proportions are human (1.8 m, head ≈ 1/7.5 of height) and
+ * the silhouette is built in layers the way real kit is worn: trousers → boots
+ * and knee pads → belt and pouches → plate carrier over the torso → helmet,
+ * ear protection and goggles. Each layer is a separate material, but each body
+ * *part* is merged to one mesh per material, so a fully kitted soldier is still
+ * about twenty draw calls.
+ *
+ * The rig (hip → spine → head, two leg chains, gun holder) and the part keys are
+ * unchanged, so the animation solver, the hit boxes and the shared-geometry
+ * cache all keep working exactly as before.
+ */
 export function makeSoldier(color: number, name?: string, scale = 1): SoldierParts {
   const g = new THREE.Group();
   const uniform = uniformMat(color);
   const pants = pantsMat();
   const gear = gearMat();
-  const skin = skinMat();
+  const leather = leatherMat();
+    const skin = skinMat();
   const visor = visorMat();
+  
+  /** webbing loop / strap: tiny boxes that read as MOLLE rows up close */
+  const molle = (m: Merger, cols: number, rows: number, w: number, h: number, y0: number, z: number, mat = gear) => {
+    for (let r = 0; r < rows; r++) {
+      for (let c = 0; c < cols; c++) {
+        const x = (c - (cols - 1) / 2) * w;
+        m.addBox(w * 0.62, h, 0.012, mat, { x, y: y0 + r * (h * 2.1), z }, 14);
+      }
+    }
+  };
 
-  /* ---- pelvis ---- */
+  /* ---- pelvis: hips, belt, buckle, pouches, holster, knife ---- */
   const hip = new THREE.Group();
   hip.position.set(0, HIP_Y, 0);
   g.add(hip);
   hip.add(
     part("pelvis", (m) => {
-      m.addBox(0.38, 0.24, 0.27, pants, { y: -0.03 }, 3.4);
-      m.addBox(0.36, 0.12, 0.25, pants, { y: -0.17 }, 3.4);
-      m.addBox(0.42, 0.07, 0.29, gear, { y: 0.1 }, 3.4);
-      m.addBox(0.08, 0.05, 0.03, gear, { y: 0.1, z: -0.155 }, 5);
-      m.addBox(0.09, 0.15, 0.1, gear, { x: 0.2, y: -0.15, z: -0.02 }, 4);
+      // trousers over the hip and glutes, slightly tapered
+      m.addChamfer(0.335, 0.2, 0.255, 0.05, pants, { y: -0.02 }, 3.4);
+      m.addChamfer(0.31, 0.12, 0.235, 0.04, pants, { y: -0.145 }, 3.4);
+      // belt with a proper buckle and keepers
+      m.addBox(0.355, 0.055, 0.27, gear, { y: 0.085 }, 6);
+      m.addBox(0.05, 0.042, 0.016, gear, { y: 0.085, z: -0.14 }, 10);
+      for (const x of [-0.11, 0.11]) m.addBox(0.022, 0.062, 0.29, gear, { x, y: 0.085 }, 8);
+      // side pouches + a dump pouch at the back
+      for (const sx of [-1, 1]) {
+        m.addChamfer(0.075, 0.11, 0.062, 0.014, gear, { x: sx * 0.175, y: 0.0, z: -0.03 }, 6);
+        m.addBox(0.08, 0.02, 0.066, gear, { x: sx * 0.175, y: 0.058, z: -0.03 }, 8);
+      }
+      m.addChamfer(0.13, 0.1, 0.06, 0.014, gear, { y: 0.02, z: 0.15 }, 6);
+      // drop-leg holster on the right, knife on the left
+      m.addChamfer(0.075, 0.17, 0.05, 0.012, gear, { x: 0.2, y: -0.16, z: -0.015 }, 5);
+      m.addBox(0.08, 0.02, 0.055, gear, { x: 0.2, y: -0.075, z: -0.015 }, 8);
+      m.addChamfer(0.045, 0.19, 0.032, 0.008, gear, { x: -0.185, y: -0.1, z: 0.02, rz: 0.12 }, 6);
+      // tourniquet + grenade on the belt line
+      m.addCyl(0.017, 0.062, 0.034, 8, gear, { x: -0.09, y: 0.025, z: -0.135, rz: Math.PI / 2 }, 10);
+      m.addBox(0.04, 0.022, 0.03, gear, { x: 0.06, y: 0.075, z: -0.145 }, 10);
     }),
   );
 
-  /* ---- chest, carrier and both arms ---- */
+  /* ---- chest: torso, plate carrier, webbing, pouches, radio, arms ---- */
   const spine = new THREE.Group();
   spine.position.set(0, 0.07, 0);
   hip.add(spine);
-  const arm = (m: Merger, sx: number, reachX: number, reachZ: number) => {
-    m.add(new THREE.SphereGeometry(0.075, 8, 6), uniform, { x: sx * 0.235, y: 0.47, sz: 1.2 });
-    m.addBox(0.11, 0.24, 0.12, uniform, { x: sx * 0.245, y: 0.36, rz: sx * 0.06 }, 4);
-    const ex = sx * 0.25;
+
+  /** a hand with four fingers and a thumb, wrapped around a grip line */
+  const hand = (m: Merger, x: number, y: number, z: number, ry: number, rx: number) => {
+    const cos = Math.cos(ry), sin = Math.sin(ry);
+    m.addChamfer(0.062, 0.08, 0.088, 0.016, gear, { x, y, z, ry, rx }, 7);
+    // fingers curl around the front of the grip
+    for (let i = 0; i < 4; i++) {
+      const t = (i - 1.5) * 0.017;
+      const ox = x + cos * t, oz = z - sin * t;
+      m.addChamfer(0.016, 0.05, 0.024, 0.005, gear, { x: ox, y: y + 0.012, z: oz - 0.036, ry, rx: rx + 0.5 }, 12);
+      m.addChamfer(0.015, 0.026, 0.02, 0.004, gear, { x: ox, y: y + 0.042, z: oz - 0.05, ry, rx: rx + 1.15 }, 12);
+    }
+    m.addChamfer(0.022, 0.026, 0.05, 0.008, gear, { x: x - sin * 0.03, y: y + 0.03, z: z + cos * 0.03, ry, rx: rx - 0.35, rz: 0.3 }, 12);
+  };
+
+  const arm = (m: Merger, sx: number, reachX: number, reachZ: number, aim: number) => {
+    // deltoid + shoulder pad
+    m.add(new THREE.SphereGeometry(0.072, 9, 7), uniform, { x: sx * 0.225, y: 0.455, sz: 1.15, sy: 1.05 });
+    m.addChamfer(0.1, 0.075, 0.13, 0.028, gear, { x: sx * 0.235, y: 0.5 }, 5);
+    // upper arm, slight taper
+    m.addChamfer(0.088, 0.235, 0.096, 0.03, uniform, { x: sx * 0.248, y: 0.33, rz: sx * 0.05 }, 5);
+    m.addChamfer(0.08, 0.09, 0.088, 0.026, uniform, { x: sx * 0.256, y: 0.215, rz: sx * 0.06 }, 5);
+    // elbow pad
+    m.addChamfer(0.07, 0.06, 0.075, 0.022, gear, { x: sx * 0.26, y: 0.185, z: 0.012 }, 7);
+    // forearm reaches for the weapon
+    const ex = sx * 0.26;
     const dx = reachX - ex;
     const dz = reachZ - 0.02;
-    const len = Math.max(0.12, Math.hypot(dx, dz));
+    const len = Math.max(0.16, Math.hypot(dx, dz));
     const ang = Math.atan2(dx, dz);
-    m.addBox(0.095, 0.1, len, uniform, { x: ex + dx / 2, y: 0.295, z: 0.02 + dz / 2, ry: ang, rx: 0.12 }, 4);
-    m.addBox(0.085, 0.09, 0.1, gear, { x: reachX, y: 0.285, z: reachZ, ry: ang }, 5);
+    m.addChamfer(0.078, 0.086, len, 0.028, uniform, { x: ex + dx / 2, y: 0.14, z: 0.02 + dz / 2, ry: ang, rx: 0.14 }, 5);
+    // glove cuff then the hand itself
+    m.addChamfer(0.072, 0.058, 0.04, 0.014, gear, { x: reachX, y: 0.135, z: reachZ + 0.035, ry: ang }, 10);
+    hand(m, reachX, 0.12, reachZ, ang, 0.2 + aim * 0.1);
   };
+
   spine.add(
     part("chest" + color, (m) => {
-      m.addBox(0.38, 0.22, 0.24, uniform, { y: 0.17 }, 3);
-      m.addBox(0.42, 0.34, 0.25, uniform, { y: 0.38 }, 3);
-      m.addBox(0.44, 0.3, 0.3, gear, { y: 0.37 }, 3);
-      m.addBox(0.3, 0.1, 0.32, gear, { y: 0.29 }, 3.4);
-      for (const x of [-0.12, 0, 0.12]) m.addBox(0.1, 0.12, 0.06, gear, { x, y: 0.29, z: 0.17 }, 4);
-      m.addBox(0.12, 0.1, 0.05, gear, { x: 0.16, y: 0.43, z: -0.17 }, 4);
-      for (const x of [-0.14, 0.14]) m.addBox(0.1, 0.22, 0.34, gear, { x, y: 0.49 }, 3.4);
-      m.addBox(0.11, 0.07, 0.02, uniform, { x: -0.13, y: 0.49, z: 0.16 }, 5);
-      m.addBox(0.1, 0.14, 0.08, gear, { x: 0.19, y: 0.09, z: -0.02 }, 4);
-      m.addBox(0.09, 0.16, 0.07, gear, { x: -0.2, y: 0.31, z: -0.06 }, 4);
-      m.addCyl(0.006, 0.006, 0.34, 5, gunmetalDark(), { x: -0.22, y: 0.57, z: -0.06 });
-      m.addBox(0.09, 0.09, 0.09, skin, { y: 0.56 }, 5);
-      arm(m, 1, 0.19, -0.3);
-      arm(m, -1, 0.05, -0.46);
+      // torso: abdomen, ribcage, chest, all softly tapered
+      m.addChamfer(0.3, 0.14, 0.2, 0.045, uniform, { y: 0.05 }, 3.2);
+      m.addChamfer(0.34, 0.16, 0.225, 0.05, uniform, { y: 0.16 }, 3.2);
+      m.addChamfer(0.375, 0.16, 0.235, 0.055, uniform, { y: 0.31 }, 3.2);
+      // neck base + collar
+      m.addCyl(0.052, 0.058, 0.1, 10, skin, { y: 0.5 }, 6);
+      m.addChamfer(0.22, 0.07, 0.19, 0.03, uniform, { y: 0.47 }, 4);
+      // front and back armour plates, with a raised centre ridge
+      m.addChamfer(0.33, 0.3, 0.075, 0.022, gear, { y: 0.29, z: -0.1 }, 3.4);
+      m.addChamfer(0.26, 0.24, 0.03, 0.014, gear, { y: 0.29, z: -0.142 }, 4);
+      m.addChamfer(0.3, 0.27, 0.055, 0.02, gear, { y: 0.29, z: 0.115 }, 3.4);
+      // cummerbund + shoulder straps with buckles
+      for (const sx of [-1, 1]) {
+        m.addChamfer(0.055, 0.15, 0.2, 0.018, gear, { x: sx * 0.185, y: 0.24 }, 5);
+        m.addChamfer(0.075, 0.2, 0.05, 0.018, gear, { x: sx * 0.125, y: 0.44, z: -0.075, rx: -0.12 }, 5);
+        m.addBox(0.05, 0.03, 0.02, gear, { x: sx * 0.125, y: 0.35, z: -0.125 }, 10);
+      }
+      // MOLLE rows across the front plate
+      molle(m, 5, 3, 0.055, 0.009, 0.2, -0.138);
+      // magazine pouches: three on the chest, one on the belt line
+      for (let i = 0; i < 3; i++) {
+        m.addChamfer(0.082, 0.115, 0.05, 0.014, gear, { x: (i - 1) * 0.095, y: 0.2, z: -0.165 }, 6);
+        m.addBox(0.086, 0.022, 0.054, gear, { x: (i - 1) * 0.095, y: 0.262, z: -0.163 }, 9);
+        m.addBox(0.014, 0.03, 0.012, gear, { x: (i - 1) * 0.095, y: 0.24, z: -0.19 }, 12);
+      }
+      // admin pouch, radio + antenna, hydration tube
+      m.addChamfer(0.09, 0.07, 0.04, 0.012, gear, { x: -0.1, y: 0.36, z: -0.15 }, 6);
+      m.addChamfer(0.07, 0.13, 0.05, 0.014, gear, { x: 0.16, y: 0.34, z: 0.09, ry: 0.2 }, 6);
+      m.addCyl(0.005, 0.005, 0.24, 6, gear, { x: 0.18, y: 0.5, z: 0.09, rz: -0.08 });
+      m.addCyl(0.006, 0.006, 0.16, 6, gear, { x: -0.14, y: 0.42, z: -0.12, rx: 0.5, rz: 0.3 });
+      // back: hydration carrier, IFAK, shoulder yoke
+      m.addChamfer(0.24, 0.2, 0.06, 0.02, gear, { y: 0.33, z: 0.15 }, 4);
+      m.addChamfer(0.1, 0.085, 0.05, 0.014, gear, { x: 0.1, y: 0.17, z: 0.155 }, 6);
+      m.addBox(0.32, 0.05, 0.02, gear, { y: 0.45, z: 0.11 }, 6);
+      // arms, reaching for the weapon
+      arm(m, 1, 0.19, -0.3, 1);
+      arm(m, -1, 0.05, -0.46, 1);
     }),
   );
 
-  /* ---- head ---- */
+  /* ---- head: face, helmet, goggles, headset ---- */
   const head = new THREE.Group();
   head.position.set(0, 0.6, 0);
   spine.add(head);
   head.add(
     part("head" + color, (m) => {
-      m.addBox(0.19, 0.2, 0.19, skin, { y: 0.08 }, 4);
-      m.add(new THREE.SphereGeometry(0.13, 14, 10, 0, Math.PI * 2, 0, Math.PI * 0.62), uniform, {
-        y: 0.13, sy: 0.95, sz: 1.05,
-      });
-      m.addCyl(0.135, 0.14, 0.02, 14, gear, { y: 0.105 }, 4);
-      m.addBox(0.2, 0.045, 0.03, visor, { y: 0.17, z: -0.115 }, 5);
-      m.addBox(0.13, 0.03, 0.02, visor, { y: 0.1, z: -0.1 }, 6);
-      m.addBox(0.07, 0.03, 0.02, skin, { y: 0.035, z: -0.1 }, 6);
+      // skull, jaw, brow, nose, ears
+      m.add(new THREE.SphereGeometry(0.098, 14, 11), skin, { y: 0.09, sy: 1.12, sz: 1.02 });
+      m.addChamfer(0.145, 0.1, 0.15, 0.04, skin, { y: 0.012, z: -0.012 }, 5);
+      m.addChamfer(0.15, 0.028, 0.03, 0.01, skin, { y: 0.135, z: -0.078 }, 9);
+      m.addChamfer(0.028, 0.05, 0.035, 0.01, skin, { y: 0.075, z: -0.098 }, 12);
+      for (const sx of [-1, 1]) {
+        m.addChamfer(0.018, 0.045, 0.03, 0.008, skin, { x: sx * 0.095, y: 0.075, z: 0.005 }, 10);
+        // deep set eyes under the brow
+        m.add(new THREE.SphereGeometry(0.014, 8, 6), visor, { x: sx * 0.036, y: 0.1, z: -0.082 });
+      }
+      m.addBox(0.05, 0.008, 0.012, visor, { y: 0.03, z: -0.088 }, 14);
+      // neck gaiter / balaclava over the lower face and throat
+      m.addChamfer(0.115, 0.09, 0.12, 0.03, gear, { y: -0.015, z: 0.005 }, 7);
+      m.addCyl(0.052, 0.06, 0.09, 10, gear, { y: -0.06 }, 8);
+      // helmet gear: dome, brim, side rails, NVG mount, strap
+      m.add(new THREE.SphereGeometry(0.118, 16, 10, 0, Math.PI * 2, 0, Math.PI * 0.55), gear, { y: 0.135, sy: 1.02, sz: 1.08 });
+      m.addCyl(0.12, 0.125, 0.022, 16, gear, { y: 0.155 }, 7);
+      for (const sx of [-1, 1]) {
+        m.addBox(0.016, 0.03, 0.11, gear, { x: sx * 0.115, y: 0.155 });
+        m.addCyl(0.032, 0.036, 0.035, 10, gear, { x: sx * 0.115, y: 0.075, rz: Math.PI / 2 }, 8);
+      }
+      m.addChamfer(0.05, 0.045, 0.032, 0.01, gear, { y: 0.185, z: -0.108 }, 8);
+      m.addCyl(0.014, 0.018, 0.028, 8, gear, { y: 0.185, z: -0.126, rx: Math.PI / 2 });
+      m.addBox(0.012, 0.11, 0.012, gear, { x: 0.104, y: 0.03, z: 0.01, rz: 0.1 }, 10);
+      m.addBox(0.012, 0.11, 0.012, gear, { x: -0.104, y: 0.03, z: 0.01, rz: -0.1 }, 10);
+      // goggles pushed up on the helmet
+      m.addCyl(0.128, 0.128, 0.03, 16, gear, { y: 0.115, sz: 1.06 }, 8);
+      m.addChamfer(0.17, 0.05, 0.05, 0.016, visor, { y: 0.12, z: -0.085 }, 6);
+      // headset band + boom mic
+      m.addCyl(0.1, 0.1, 0.012, 12, gear, { y: 0.17, sz: 1.0 }, 8);
+      m.addCyl(0.004, 0.004, 0.12, 6, gear, { x: -0.05, y: 0.02, z: -0.09, rx: 0.4, rz: -0.5 });
+      m.addChamfer(0.022, 0.016, 0.016, 0.006, gear, { x: -0.075, y: -0.005, z: -0.115 }, 14);
     }),
   );
 
-  /* ---- legs: hip + knee joints ---- */
+  /* ---- legs: thigh with cargo pocket, knee pad, boot ---- */
   const leg = (sx: number) => {
     const thigh = new THREE.Group();
-    thigh.position.set(sx * 0.11, LEG_Y, 0);
+    thigh.position.set(sx * 0.105, LEG_Y, 0);
     g.add(thigh);
     thigh.add(
       part("thigh" + (sx < 0 ? "L" : "R"), (m) => {
-        m.addBox(0.17, 0.4, 0.19, pants, { y: -0.2 }, 3.4);
-        m.addBox(0.175, 0.06, 0.02, pants, { y: -0.13, z: -0.095 }, 6);
+        m.addChamfer(0.155, 0.34, 0.17, 0.05, pants, { y: -0.18 }, 3.4);
+        m.addChamfer(0.14, 0.12, 0.155, 0.04, pants, { y: -0.36 }, 3.4);
+        // cargo pocket with a flap and a strap
+        m.addChamfer(0.09, 0.115, 0.028, 0.01, pants, { x: sx * 0.055, y: -0.16, z: -0.075 }, 7);
+        m.addBox(0.092, 0.022, 0.032, pants, { x: sx * 0.055, y: -0.098, z: -0.076 }, 9);
+        m.addBox(0.088, 0.026, 0.02, gear, { x: sx * 0.055, y: -0.24, z: -0.08 }, 9);
+        // knee pad strap top edge
+        m.addBox(0.15, 0.022, 0.024, gear, { y: -0.3, z: -0.082 }, 9);
       }),
     );
     const knee = new THREE.Group();
@@ -745,11 +1067,21 @@ export function makeSoldier(color: number, name?: string, scale = 1): SoldierPar
     thigh.add(knee);
     knee.add(
       part("shin" + (sx < 0 ? "L" : "R"), (m) => {
-        m.addBox(0.15, 0.1, 0.16, gear, { y: -0.03, z: -0.01 }, 4);
-        m.addBox(0.09, 0.13, 0.05, gear, { x: sx * 0.09, y: -0.26, z: 0.01 }, 4);
-        m.addBox(0.15, 0.34, 0.17, pants, { y: -0.19 }, 3.4);
-        m.addBox(0.16, 0.14, 0.25, gear, { y: -0.4, z: -0.04 }, 3.6);
-        m.addBox(0.165, 0.04, 0.26, gear, { y: -0.34, z: -0.04 }, 4);
+        // knee pad: hard gear cup over the kneecap
+        m.addChamfer(0.125, 0.1, 0.055, 0.02, gear, { y: -0.01, z: -0.075 }, 6);
+        m.addChamfer(0.1, 0.075, 0.03, 0.014, gear, { y: -0.005, z: -0.1 }, 8);
+        // shin
+        m.addChamfer(0.135, 0.16, 0.15, 0.045, pants, { y: -0.135 }, 3.4);
+        m.addChamfer(0.12, 0.14, 0.135, 0.04, pants, { y: -0.27 }, 3.4);
+        // boot: ankle collar, upper, heel, sole with a toe cap
+        m.addChamfer(0.125, 0.075, 0.135, 0.03, leather, { y: -0.35, z: 0.005 }, 6);
+        m.addChamfer(0.13, 0.11, 0.2, 0.03, leather, { y: -0.42, z: -0.035 }, 5);
+        m.addChamfer(0.115, 0.06, 0.075, 0.022, leather, { y: -0.43, z: -0.135 }, 8);
+        m.addBox(0.128, 0.03, 0.06, gear, { y: -0.395, z: 0.03 }, 10);
+        for (let i = 0; i < 3; i++) m.addBox(0.1, 0.008, 0.012, gear, { y: -0.37 - i * 0.028, z: -0.085 }, 14);
+        m.addChamfer(0.14, 0.03, 0.235, 0.012, leather, { y: -0.475, z: -0.045 }, 6);
+        m.addBox(0.145, 0.022, 0.075, leather, { y: -0.455, z: 0.045 }, 8);
+        m.addBox(0.15, 0.02, 0.24, gear, { y: -0.487, z: -0.045 }, 8);
       }),
     );
     return { thigh, knee };

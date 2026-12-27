@@ -380,14 +380,60 @@ Texture cost: ~0.7 s once, baked while the player is still in the menu, so a
 match never hitches on first draw.
 
 ### Models — `src/game/models.ts`
-* **Weapons** are rebuilt part by part (slide + serrations, ejection port, sights,
-  rails, trigger groups, magazines, gas tubes, muzzle devices, scopes with bells
-  and rings, bolt handles, wooden furniture, suppressors, katana wrap). Parts are
-  grouped by material — blued steel, polymer, walnut, brass — and merged, so a
-  detailed gun still costs only 3–5 draw calls.
-* **Soldiers** get plate carriers, pouches, belts, shoulder pads, radio and
-  antenna, kneepads, helmets with brims and goggles, gloved hands that actually
-  meet on the weapon, and a two-joint arm chain per hand.
+
+![character and weapon detail pass](docs/assets-preview.png)
+
+*Offline geometry render of the shipped meshes (software rasteriser, flat
+material albedo, no engine lighting) — see `tools/asset-render.mjs`.*
+
+* **Weapons** are rebuilt part by part, and each of the fifteen is built from its
+  own code path rather than a recoloured base mesh: receivers, dust covers, gas
+  tubes, muzzle devices, sights and optics, magazines with floorplates and a
+  visible top round, trigger guards and shoes, charging handles, sling points,
+  rails, and socket-head screws/pins on every receiver. Parts are grouped by
+  material — blued steel, polymer, walnut, brass — and merged, so a detailed gun
+  still costs only 3–6 draw calls (548–1,168 triangles each).
+  Puttees apart, the silhouettes are specific: the Uzi's squared receiver and
+  top-cover latch, the MP5's rotary selector and slim magazine well, the P90's
+  bullpup magazine lying along the top, the AK's riveted receiver and cleaning
+  rod, the M4's buffer tube, collapsing stock, forward assist and QD mount, the
+  AUG's integrated optic and folding foregrip, and three genuinely different
+  precision rifles (slim forward-scout with folded bipod, thumbhole magnum with
+  fluted barrel and muzzle brake, and a long DMR with side rail and curved
+  20-round magazine).
+* **Soldiers** are assembled in the layers real kit is worn in: trousers with
+  knee-pad straps, boots with laces and toe caps, belt and pouches, plate carrier
+  over the torso with cummerbund and shoulder straps, radio and antenna,
+  helmet with brim, side rails and goggles on the lens, a bolster pack, and
+  gloved hands with individual fingers that close on the weapon. The head is
+  modelled with brow, cheekbones, nose, mouth, jaw and neck; the body is 5,964
+  triangles across 18 meshes (six materials: team fabric, trousers, nylon gear,
+  leather, skin, goggles) versus 2,010 triangles before the pass.
+* **Material separation** is the point of the exercise: skin is a dielectric
+  with a pore normal map and a warm sheen stand-in for subsurface scatter;
+  cordura has a woven normal + packed roughness/metalness map; leather is
+  pebbled and semi-gloss; team fabric uses a coarse sheen-mapped burlap; goggle
+  glass is a smoked clearcoat dielectric that mirrors the sky.
+* **First-person hands** (`engine.ts`) are built from the weapon's own muzzle
+  and grip data, so the support hand always lands on the handguard instead of a
+  hard-coded offset: leather palm, four two-phalanx fingers that curl around the
+  handguard, an opposed thumb, a composite knuckle plate and a rolled cuff into
+  a forearm.
+* **Performance**: the detail pass roughly tripled character triangles, so
+  soldiers beyond 38 m stop casting into the sun shadow map (cached per actor,
+  one traverse on change). Close-up shading and shadows are untouched, and the
+  environment budget is unchanged (66 meshes, 67,464 triangles, 52 shadow
+  casters, 51 materials).
+
+#### Reproducing the preview
+`tools/asset-render.mjs` is a dependency-free software rasteriser (perspective
+projection + z-buffer + lambert/rim shading) that walks the real merged meshes.
+It is a development tool only and is not part of the bundle:
+```
+npx esbuild tools/asset-render.mjs --bundle --format=esm --platform=node \
+  --outfile=.check/asset-render.bundle.mjs --external:three --external:@napi-rs/canvas \
+  && node .check/asset-render.bundle.mjs   # needs dev-only @napi-rs/canvas
+```
 
 ### Environment — `src/game/map.ts`, `props.ts`, `geo.ts`
 * Sandstone boundary walls with plinths, coping stones, crenellations, stone

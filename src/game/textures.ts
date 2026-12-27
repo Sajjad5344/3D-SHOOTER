@@ -824,6 +824,100 @@ export const burlapTex = () =>
   );
 
 /* ------------------------------------------------------------------ *
+ * character + weapon surfaces: nylon, leather, skin, composite
+ * ------------------------------------------------------------------ */
+
+/** tight ripstop nylon — tactical webbing, pouches, carriers */
+export const corduraTex = () =>
+  cached("cordura", () =>
+    bake(
+      256,
+      (u, v, o) => {
+        const n = N_FAB;
+        // fine warp/weft plus the heavier ripstop grid every 32 px
+        const warp = Math.sin(u * TAU * 96);
+        const weft = Math.sin(v * TAU * 96);
+        const weave = (warp * 0.5 + 0.5) * (weft * 0.5 + 0.5);
+        const gu = Math.abs(((u * 8) % 1) - 0.5) * 2;
+        const gv = Math.abs(((v * 8) % 1) - 0.5) * 2;
+        const grid = Math.max(smoothstep(0.82, 1.0, gu), smoothstep(0.82, 1.0, gv));
+        const blotch = n.fbm(u, v, 3, 5);
+        const scuff = smoothstep(0.72, 0.95, n.fbm(u + 0.4, v + 0.2, 2, 7));
+        const c = 74 + (blotch - 0.5) * 22 + (weave - 0.5) * 12 + grid * 10 - scuff * 16;
+        o.r = c + 2; o.g = c + 3; o.b = c;
+        o.rough = 0.84 - weave * 0.05 + scuff * 0.1;
+        o.metal = 0.02;
+        o.h = 0.5 + (weave - 0.5) * 0.35 + grid * 0.22 + (blotch - 0.5) * 0.18;
+      },
+      3,
+    ),
+  );
+
+/** pebbled leather for boots and gloves — grain clusters plus a worn sheen */
+export const leatherTex = () =>
+  cached("leather", () =>
+    bake(
+      256,
+      (u, v, o) => {
+        const n = N_FAB;
+        const pebble = n.fbm(u * 1.0, v * 1.0, 4, 26);
+        const fine = n.value2(u, v, 120, 120);
+        const crease = 1 - smoothstep(0.0, 0.34, Math.abs(n.ridged(u, v * 1.6, 3, 6) - 0.5));
+        const worn = smoothstep(0.6, 0.95, n.fbm(u + 0.7, v + 0.1, 2, 4));
+        const c = 54 + (pebble - 0.5) * 40 + (fine - 0.5) * 14 - crease * 14 + worn * 26;
+        o.r = c + 8; o.g = c + 1; o.b = c - 6;
+        o.rough = 0.62 + (1 - pebble) * 0.2 - worn * 0.18 + crease * 0.08;
+        o.metal = 0.04;
+        o.h = 0.5 + (pebble - 0.5) * 0.7 + (fine - 0.5) * 0.15 - crease * 0.25;
+      },
+      5,
+    ),
+  );
+
+/** skin: fine pores over soft mottling, low amplitude so it never reads as cloth */
+export const skinTex = () =>
+  cached("skin", () =>
+    bake(
+      192,
+      (u, v, o) => {
+        const n = N_FAB;
+        const pore = n.value2(u, v, 150, 150);
+        const pores = smoothstep(0.72, 0.95, pore);
+        const mottle = n.fbm(u, v, 3, 6);
+        const blush = n.fbm(u + 0.5, v + 0.5, 2, 3);
+        const base = 198 + (mottle - 0.5) * 26;
+        o.r = base + blush * 14;
+        o.g = base - 26 + (mottle - 0.5) * 18;
+        o.b = base - 62 + (mottle - 0.5) * 12;
+        o.rough = 0.58 + (1 - pores) * 0.1 + (mottle - 0.5) * 0.06;
+        o.metal = 0;
+        o.h = 0.5 - pores * 0.5 + (mottle - 0.5) * 0.12;
+      },
+      2.2,
+    ),
+  );
+
+/** matte composite shell (helmets, pads): broad roughness breakup, faint scratches */
+export const compositeTex = () =>
+  cached("composite", () =>
+    bake(
+      256,
+      (u, v, o) => {
+        const n = N_FAB;
+        const grain = n.value2(u, v, 64, 64);
+        const broad = n.fbm(u, v, 3, 4);
+        const scratch = smoothstep(0.86, 1.0, n.ridged(u * 1.0, v * 0.35, 2, 9));
+        const c = 58 + (broad - 0.5) * 24 + (grain - 0.5) * 12 - scratch * 22;
+        o.r = c + 1; o.g = c + 1; o.b = c - 1;
+        o.rough = 0.66 + (broad - 0.5) * 0.2 - scratch * 0.25;
+        o.metal = 0.05;
+        o.h = 0.5 + (grain - 0.5) * 0.3 + (broad - 0.5) * 0.2 - scratch * 0.3;
+      },
+      2.5,
+    ),
+  );
+
+/* ------------------------------------------------------------------ *
  * palm trunk bark + frond + grass alpha cards
  * ------------------------------------------------------------------ */
 
