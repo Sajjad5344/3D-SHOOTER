@@ -26,6 +26,36 @@ export const ACTION_NAMES: Record<Action, string> = {
 
 export type Quality = "low" | "medium" | "high" | "ultra";
 
+/**
+ * Individually adjustable post-processing effects. The quality preset fills
+ * these in, but every one of them can then be changed on its own — a player who
+ * only wants bloom, or who wants motion blur off for clarity, can have it.
+ */
+export interface FxSettings {
+  /** camera motion blur strength, 0 = off */
+  motionBlur: number;
+  /** depth of field amount, 0 = off */
+  dof: number;
+  /** bloom multiplier, 0 = off */
+  bloom: number;
+  /** film grain amount, 0 = off */
+  grain: number;
+  ssao: boolean;
+  ssr: boolean;
+  rays: boolean;
+  /** chromatic aberration + lens vignette */
+  lens: boolean;
+  /** colour grade (curve, split tone, weather tint) */
+  grade: boolean;
+}
+
+export const FX_PRESETS: Record<Quality, FxSettings> = {
+  low: { motionBlur: 0, dof: 0, bloom: 0, grain: 0, ssao: false, ssr: false, rays: false, lens: false, grade: false },
+  medium: { motionBlur: 0.28, dof: 0, bloom: 0.7, grain: 0, ssao: false, ssr: false, rays: false, lens: true, grade: false },
+  high: { motionBlur: 0.5, dof: 0.3, bloom: 0.85, grain: 0.3, ssao: true, ssr: false, rays: true, lens: true, grade: true },
+  ultra: { motionBlur: 0.68, dof: 0.5, bloom: 1, grain: 0.4, ssao: true, ssr: true, rays: true, lens: true, grade: true },
+};
+
 export interface Settings {
   keys: Record<Action, string>;
   brightness: number;
@@ -39,6 +69,8 @@ export interface Settings {
   crosshair: string;
   crosshairSize: number;
   playerName: string;
+  /** per effect post-processing controls */
+  fx: FxSettings;
 }
 
 export const DEFAULT_KEYS: Record<Action, string> = {
@@ -62,6 +94,7 @@ export const DEFAULT_SETTINGS: Settings = {
   crosshair: "#4ade80",
   crosshairSize: 8,
   playerName: "بازیکن",
+  fx: { ...FX_PRESETS.high },
 };
 
 const KEY = "cs-arena-settings";
@@ -69,10 +102,18 @@ const KEY = "cs-arena-settings";
 export function loadSettings(): Settings {
   try {
     const s = JSON.parse(localStorage.getItem(KEY) || "{}");
-    return { ...DEFAULT_SETTINGS, ...s, keys: { ...DEFAULT_KEYS, ...(s.keys || {}) } };
+    const quality: Quality = s.quality ?? DEFAULT_SETTINGS.quality;
+    // saves written before the effect toggles existed fall back to their preset
+    const fx: FxSettings = { ...FX_PRESETS[quality] ?? FX_PRESETS.high, ...(s.fx || {}) };
+    return { ...DEFAULT_SETTINGS, ...s, quality, fx, keys: { ...DEFAULT_KEYS, ...(s.keys || {}) } };
   } catch {
     return DEFAULT_SETTINGS;
   }
+}
+
+/** apply a quality preset to the effect toggles (the player can tweak after) */
+export function withQuality(s: Settings, q: Quality): Settings {
+  return { ...s, quality: q, fx: { ...FX_PRESETS[q] } };
 }
 
 export function saveSettings(s: Settings) {

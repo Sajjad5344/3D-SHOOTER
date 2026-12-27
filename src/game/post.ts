@@ -20,7 +20,9 @@ import { OutputPass } from "three/addons/postprocessing/OutputPass.js";
 import { SMAAPass } from "three/addons/postprocessing/SMAAPass.js";
 import { FXAAPass } from "three/addons/postprocessing/FXAAPass.js";
 
-export type Quality = "low" | "medium" | "high" | "ultra";
+import { FX_PRESETS, type FxSettings, type Quality } from "./settings";
+
+export type { Quality } from "./settings";
 
 const QUAD_VERT = /* glsl */ `
 varying vec2 vUv;
@@ -255,24 +257,175 @@ const GRADE_FRAG = /* glsl */ `
 precision highp float;
 varying vec2 vUv;
 uniform sampler2D tDiffuse;
+uniform vec2 uResolution;
 uniform float uVignette;
 uniform float uContrast;
 uniform float uSat;
 uniform vec3 uTint;
+uniform float uCA;        // chromatic aberration in uv units
+uniform float uGrain;
+uniform float uTime;
+uniform float uImpact;    // 0..1 damage / hit feedback
+uniform float uFlash;     // 0..1 muzzle flash feedback
+
+float hash12(vec2 p) {
+  vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+  p3 += dot(p3, p3.yzx + 33.33);
+  return fract((p3.x + p3.y) * p3.z);
+}
 
 void main() {
-  vec3 c = texture2D(tDiffuse, vUv).rgb;
+  vec2 dir = vUv - 0.5;
+  float r2 = dot(dir, dir);
+
+  // lens: lateral chromatic aberration grows toward the edges and spikes on
+  // damage, exactly where a real lens is worst
+  float ca = uCA * (1.0 + uImpact * 3.0);
+  vec3 c;
+  c.r = texture2D(tDiffuse, vUv - dir * r2 * ca * 4.0).r;
+  c.g = texture2D(tDiffuse, vUv).g;
+  c.b = texture2D(tDiffuse, vUv + dir * r2 * ca * 4.0).b;
+
+  // muzzle flash warms and lifts the whole frame for a few milliseconds
+  c *= 1.0 + uFlash * 0.16;
+  c += uFlash * vec3(0.05, 0.035, 0.012);
+
   float luma = dot(c, vec3(0.2126, 0.7152, 0.0722));
   // split tone: cool shadows, warm highlights
   c *= mix(vec3(0.96, 0.99, 1.05), vec3(1.04, 1.005, 0.955), clamp(luma, 0.0, 1.0));
   // weather grade: saturation and a tint that follows the dust loading
   c = mix(vec3(dot(c, vec3(0.2126, 0.7152, 0.0722))), c, uSat) * uTint;
+  // damage: push the frame toward a hot red wash
+  if (uImpact > 0.001) {
+    float l = dot(c, vec3(0.2126, 0.7152, 0.0722));
+    c = mix(c, vec3(l) * vec3(1.35, 0.42, 0.36), uImpact * 0.42);
+  }
   // soft contrast curve, no clipping
   c = mix(c, smoothstep(0.0, 1.0, c), uContrast);
-  // vignette, measured from the frame diagonal
-  vec2 d = (vUv - 0.5) * vec2(1.0, 0.82);
-  float v = 1.0 - uVignette * smoothstep(0.08, 0.52, length(d));
-  gl_FragColor = vec4(max(c * v, vec3(0.0)), 1.0);
+
+  // vignette, measured from the frame centre; tightens when hit
+  vec2 vd = dir * vec2(1.0, 0.82);
+  float vig = uVignette + uImpact * 0.3;
+  float v = 1.0 - vig * smoothstep(0.08, 0.52, length(vd));
+  c *= v;
+
+  // film grain, stronger in the shadows so highlights stay clean
+  if (uGrain > 0.001) {
+    float n = hash12(floor(vUv * uResolution) + fract(uTime) * 977.0) - 0.5;
+    c += n * uGrain * 0.13 * (1.0 - clamp(dot(c, vec3(0.28)), 0.0, 1.0) * 0.7);
+  }
+
+  // ordered-ish dither kills gradient banding in the sky and the haze
+  c += (hash12(vUv * uResolution + 0.37) - 0.5) * (1.0 / 255.0);
+
+  gl_FragColor = vec4(max(c, vec3(0.0)), 1.0);
+}
+`;
+
+/* ------------------------------------------------------------------ *
+ * camera motion blur — reproject every pixel with last frame's view matrix
+ * ------------------------------------------------------------------ */
+
+const MOTION_BLUR_FRAG = /* glsl */ `
+precision highp float;
+varying vec2 vUv;
+${DEPTH_UTILS}
+uniform sampler2D tDiffuse;
+uniform mat4 uPrevViewProj;
+uniform mat4 uCamWorld;
+uniform vec3 uCamPos;
+uniform vec2 uVelScale;
+uniform float uStrength;
+uniform float uMaxLen;
+
+void main() {
+  vec4 base = texture2D(tDiffuse, vUv);
+  float d = texture2D(tDepth, vUv).x;
+
+  vec3 world;
+  if (d >= 0.99999) {
+    // sky: treat the pixel as a point at infinity along its view ray, so the
+    // smear follows camera rotation instead of exploding through the far plane
+    vec4 clip = vec4(vUv * 2.0 - 1.0, 1.0, 1.0);
+    vec4 v = uProjInv * clip;
+    vec3 dir = normalize(mat3(uCamWorld) * normalize(v.xyz / v.w));
+    world = uCamPos + dir * 900.0;
+  } else {
+    world = (uCamWorld * vec4(viewPos(vUv), 1.0)).xyz;
+  }
+
+  vec4 pc = uPrevViewProj * vec4(world, 1.0);
+  if (pc.w <= 0.0) { gl_FragColor = base; return; }
+  vec2 prevUV = pc.xy / pc.w * 0.5 + 0.5;
+
+  vec2 vel = (vUv - prevUV) * uVelScale;
+  float len = length(vel);
+  if (len < 0.00035) { gl_FragColor = base; return; }
+  // clamp the smear so a whip turn or a respawn never smears the whole frame
+  vel *= min(1.0, uMaxLen / len) * uStrength;
+
+  vec3 sum = base.rgb;
+  float wsum = 1.0;
+  for (int i = 1; i < 9; i++) {
+    float t = float(i) / 8.0;
+    vec2 uv = vUv - vel * t;
+    if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) break;
+    float sd = texture2D(tDepth, uv).x;
+    // reject taps across a silhouette so nothing ghosts through geometry
+    float w = 1.0;
+    if (d < 0.99999 && sd < 0.99999) w = smoothstep(0.72, 0.98, min(d, sd) / max(d, sd));
+    sum += texture2D(tDiffuse, uv).rgb * w;
+    wsum += w;
+  }
+  gl_FragColor = vec4(sum / wsum, 1.0);
+}
+`;
+
+/* ------------------------------------------------------------------ *
+ * depth of field — thin lens approximation, background biased so the
+ * crosshair, the weapon and nearby enemies always stay readable
+ * ------------------------------------------------------------------ */
+
+const DOF_FRAG = /* glsl */ `
+precision highp float;
+varying vec2 vUv;
+${DEPTH_UTILS}
+uniform sampler2D tDiffuse;
+uniform float uFocus;     // metres
+uniform float uAperture;  // 0..1
+uniform vec2 uMaxBlur;    // uv radius at full circle of confusion
+
+float coc(vec2 uv) {
+  float d = texture2D(tDepth, uv).x;
+  if (d >= 0.99999) return 1.0;
+  float dist = -viewPos(uv).z;
+  // Background only, with a long falloff: the first ~40 m past the focus plane
+  // stay essentially sharp, so the blur reads as depth in the far field and
+  // never softens an enemy the player is actually shooting at.
+  float c = clamp((dist - uFocus) / (uFocus * 0.55 + 55.0), 0.0, 1.0);
+  return c * c * uAperture;
+}
+
+void main() {
+  vec3 col = texture2D(tDiffuse, vUv).rgb;
+  float c0 = coc(vUv);
+  if (c0 < 0.002) { gl_FragColor = vec4(col, 1.0); return; }
+
+  vec3 sum = col;
+  float wsum = 1.0;
+  for (int i = 0; i < 12; i++) {
+    float a = float(i) * 2.39996;
+    float r = sqrt((float(i) + 0.5) / 12.0);
+    vec2 off = vec2(cos(a), sin(a)) * r * uMaxBlur * c0;
+    vec2 uv = vUv + off;
+    if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) continue;
+    // a tap only contributes if it is out of focus too: sharp foreground is
+    // never dragged into the blur
+    float w = coc(uv) * c0;
+    sum += texture2D(tDiffuse, uv).rgb * w;
+    wsum += w;
+  }
+  gl_FragColor = vec4(sum / wsum, 1.0);
 }
 `;
 
@@ -409,6 +562,7 @@ export interface PostLook {
 }
 
 const SUN_WORK = new THREE.Vector3();
+const PREV_TMP = new THREE.Matrix4();
 
 export interface PostOptions {
   renderer: THREE.WebGLRenderer;
@@ -445,17 +599,30 @@ export class Post {
   private rayB!: THREE.WebGLRenderTarget;
   private rayMask!: THREE.WebGLRenderTarget;
   private bloom!: UnrealBloomPass;
+  private dofPass!: QuadPass;
+  private motionBlurPass!: QuadPass;
   private gradePass!: QuadPass;
   private output!: OutputPass;
   private aa: Pass | null = null;
   private width: number;
   private height: number;
+  private dw = 2;
+  private dh = 2;
   private hdr: boolean;
   quality: Quality;
   /** set when the pipeline could not be set up or blew up at runtime */
   failed = false;
   /** current god ray strength (0 when the sun is off screen) */
   private rayStrength = 0;
+  /** live effect toggles (quality preset, then player overrides) */
+  private fx: FxSettings = { ...FX_PRESETS.high };
+  /** damage / muzzle flash feedback, fed by the engine each frame */
+  private feedback = { flash: 0, impact: 0 };
+  private focus = 30;
+  private prevViewProj = new THREE.Matrix4();
+  private prevCamPos = new THREE.Vector3();
+  private hasPrev = false;
+  private elapsed = 0;
 
   constructor(o: PostOptions) {
     this.renderer = o.renderer;
@@ -474,6 +641,8 @@ export class Post {
     const pr = this.renderer.getPixelRatio();
     const dw = Math.max(2, Math.round(this.width * pr));
     const dh = Math.max(2, Math.round(this.height * pr));
+    this.dw = dw;
+    this.dh = dh;
     // MSAA on the scene target: memory scales with samples, so trim it back on
     // very large framebuffers where SMAA alone already does a good job
     const mp = (dw * dh) / 1e6;
@@ -615,21 +784,58 @@ export class Post {
       }),
     );
 
+    // ---- depth of field (single gather pass, background biased)
+    this.dofPass = new QuadPass(
+      quadMaterial(DOF_FRAG, {
+        tDiffuse: { value: null },
+        tDepth: { value: this.depth },
+        uProj: { value: this.camera.projectionMatrix.clone() },
+        uProjInv: { value: new THREE.Matrix4() },
+        uFocus: { value: 30 },
+        uAperture: { value: 0.4 },
+        uMaxBlur: { value: new THREE.Vector2(4 / dw, 4 / dh) },
+      }),
+    );
+
+    // ---- camera motion blur, driven by last frame's view-projection
+    this.motionBlurPass = new QuadPass(
+      quadMaterial(MOTION_BLUR_FRAG, {
+        tDiffuse: { value: null },
+        tDepth: { value: this.depth },
+        uProj: { value: this.camera.projectionMatrix.clone() },
+        uProjInv: { value: new THREE.Matrix4() },
+        uPrevViewProj: { value: new THREE.Matrix4() },
+        uCamWorld: { value: new THREE.Matrix4() },
+        uCamPos: { value: new THREE.Vector3() },
+        uVelScale: { value: new THREE.Vector2(1, 1) },
+        uStrength: { value: 0.5 },
+        uMaxLen: { value: 0.028 },
+      }),
+    );
+
     this.bloom = new UnrealBloomPass(new THREE.Vector2(dw, dh), 0.42, 0.62, 1.02);
     this.output = new OutputPass();
     this.gradePass = new QuadPass(
       quadMaterial(GRADE_FRAG, {
         tDiffuse: { value: null },
+        uResolution: { value: new THREE.Vector2(dw, dh) },
         uVignette: { value: 0.24 },
         uContrast: { value: 0.2 },
         uSat: { value: 1 },
         uTint: { value: new THREE.Color(0xffffff) },
+        uCA: { value: 0.0022 },
+        uGrain: { value: 0.3 },
+        uTime: { value: 0 },
+        uImpact: { value: 0 },
+        uFlash: { value: 0 },
       }),
     );
 
     this.composer.addPass(this.applyPass);
     this.composer.addPass(this.rayCompose);
     this.composer.addPass(this.ssrPass);
+    this.composer.addPass(this.dofPass);
+    this.composer.addPass(this.motionBlurPass);
     this.composer.addPass(this.bloom);
     this.composer.addPass(this.output);
     this.composer.addPass(this.gradePass);
@@ -643,25 +849,16 @@ export class Post {
    */
   setQuality(q: Quality) {
     this.quality = q;
+    // a new tier resets the individual toggles to that tier's preset; the
+    // player can then override any of them through updateFx()
+    this.fx = { ...FX_PRESETS[q] };
     const composited = q !== "low";
-    const ao = q === "high" || q === "ultra";
-    const rays = q === "high" || q === "ultra";
-    this.applyPass.enabled = composited;
-    // the AO buffer is only produced on the top tiers; the composite pass then
-    // runs with AO strength 0 and still does the aerial perspective
-    this.aoPass.enabled = ao;
-    (this.applyPass.material.uniforms.uAOStrength.value as number) = ao ? 0.85 : 0;
-    this.rayCompose.enabled = rays;
-    this.ssrPass.enabled = q === "ultra";
-    this.bloom.enabled = composited;
-    this.output.enabled = composited;
-
-    this.gradePass.enabled = q === "high" || q === "ultra";
     (this.gradePass.material.uniforms.uVignette.value as number) = q === "ultra" ? 0.26 : 0.22;
-
     this.bloom.strength = q === "ultra" ? 0.5 : q === "high" ? 0.42 : 0.3;
     this.bloom.threshold = q === "ultra" ? 0.96 : 1.02;
-    this.bloom.radius = q === "ultra" ? 0.7 : 0.6;
+    this.bloom.radius = q === "ultra" ? 0.72 : 0.6;
+    this.output.enabled = composited;
+    this.applyFx();
 
     // anti aliasing: SMAA where the budget allows, cheap FXAA on medium
     if (this.aa) {
@@ -677,6 +874,58 @@ export class Post {
       this.composer.addPass(this.aa);
     }
     return composited;
+  }
+
+  /** apply the current effect toggles (called on tier change and by the UI) */
+  updateFx(fx: FxSettings) {
+    this.fx = { ...fx };
+    this.applyFx();
+  }
+
+  private applyFx() {
+    const fx = this.fx;
+    const composited = this.quality !== "low";
+    // SSAO needs its half res buffer, which only exists on the top tiers
+    const ao = fx.ssao && (this.quality === "high" || this.quality === "ultra");
+    this.aoPass.enabled = ao;
+    (this.applyPass.material.uniforms.uAOStrength.value as number) = ao ? 0.85 : 0;
+    this.applyPass.enabled = composited;
+
+    this.rayCompose.enabled = composited && fx.rays;
+    if (!this.rayCompose.enabled) this.rayStrength = 0;
+
+    this.ssrPass.enabled = composited && fx.ssr;
+    this.dofPass.enabled = composited && fx.dof > 0.001;
+    this.motionBlurPass.enabled = composited && fx.motionBlur > 0.001;
+    this.bloom.enabled = composited && fx.bloom > 0.001;
+    this.gradePass.enabled = composited && (fx.grade || fx.lens || fx.grain > 0.001);
+
+    const u = this.gradePass.material.uniforms;
+    u.uCA.value = fx.lens ? 0.0024 : 0;
+    (u.uGrain.value as number) = fx.grain;
+    (u.uContrast.value as number) = fx.grade ? (this.quality === "ultra" ? 0.22 : 0.19) : 0;
+
+    // dof radius in pixels -> uv, refreshed here because it depends on amount
+    const blurPx = 2 + fx.dof * 6;
+    const mb = this.motionBlurPass.material.uniforms;
+    (mb.uStrength.value as number) = fx.motionBlur;
+    const dof = this.dofPass.material.uniforms;
+    (dof.uAperture.value as number) = 0.35 + fx.dof * 0.75;
+    (dof.uMaxBlur.value as THREE.Vector2).set(blurPx / this.dw, blurPx / this.dh);
+  }
+
+  /** focus distance in metres (and how hard the background falls off) */
+  setFocus(distance: number, aperture = 1) {
+    this.focus = THREE.MathUtils.clamp(distance, 10, 160);
+    const dof = this.dofPass.material.uniforms;
+    dof.uFocus.value = this.focus;
+    (dof.uAperture.value as number) = (0.35 + this.fx.dof * 0.75) * aperture;
+  }
+
+  /** transient screen feedback: muzzle flash lift and damage punch */
+  setFeedback(o: { flash?: number; impact?: number }) {
+    if (o.flash !== undefined) this.feedback.flash = o.flash;
+    if (o.impact !== undefined) this.feedback.impact = o.impact;
   }
 
   /**
@@ -735,6 +984,12 @@ export class Post {
     (this.aoPass.material.uniforms.uTexel.value as THREE.Vector2).set(1 / dw, 1 / dh);
     (this.aoBlurPass.material.uniforms.uTexel.value as THREE.Vector2).set(1 / aoW, 1 / aoH);
     (this.ssrPass.material.uniforms.uTexel.value as THREE.Vector2).set(1 / dw, 1 / dh);
+    this.dw = dw;
+    this.dh = dh;
+    (this.gradePass.material.uniforms.uResolution.value as THREE.Vector2).set(dw, dh);
+    (this.motionBlurPass.material.uniforms.uVelScale.value as THREE.Vector2).set(dw / dh, 1);
+    const blurPx = 2 + this.fx.dof * 6;
+    (this.dofPass.material.uniforms.uMaxBlur.value as THREE.Vector2).set(blurPx / dw, blurPx / dh);
     const rayW = Math.max(2, Math.floor(dw / 4));
     const rayH = Math.max(2, Math.floor(dh / 4));
     this.rayMask.setSize(rayW, rayH);
@@ -762,6 +1017,7 @@ export class Post {
       (this.ssrPass.material.uniforms.uProj.value as THREE.Matrix4).copy(this.camera.projectionMatrix);
 
       // the aerial perspective needs the camera basis and world position
+      this.camera.updateMatrixWorld();
       const cu = this.applyPass.material.uniforms;
       (cu.uProj.value as THREE.Matrix4).copy(this.camera.projectionMatrix);
       (cu.uCamWorld.value as THREE.Matrix4).copy(this.camera.matrixWorld);
@@ -773,6 +1029,35 @@ export class Post {
       r.clearDepth();
       r.render(this.vmScene, this.vmCamera);
       r.setRenderTarget(null);
+
+      /* ---- depth of field and motion blur uniforms ---- */
+      const du = this.dofPass.material.uniforms;
+      (du.uProj.value as THREE.Matrix4).copy(this.camera.projectionMatrix);
+      (du.uProjInv.value as THREE.Matrix4).copy(this.camera.projectionMatrixInverse);
+
+      const mu = this.motionBlurPass.material.uniforms;
+      (mu.uProj.value as THREE.Matrix4).copy(this.camera.projectionMatrix);
+      (mu.uProjInv.value as THREE.Matrix4).copy(this.camera.projectionMatrixInverse);
+      (mu.uCamWorld.value as THREE.Matrix4).copy(this.camera.matrixWorld);
+      (mu.uCamPos.value as THREE.Vector3).setFromMatrixPosition(this.camera.matrixWorld);
+      // a respawn or a scene cut teleports the camera: skip that frame's
+      // reprojection instead of smearing the whole screen
+      const jumped = this.hasPrev && this.prevCamPos.distanceToSquared(this.camera.position) > 6.25;
+      const prev = this.hasPrev && !jumped
+        ? this.prevViewProj
+        : PREV_TMP.copy(this.camera.projectionMatrix).multiply(this.camera.matrixWorldInverse);
+      (mu.uPrevViewProj.value as THREE.Matrix4).copy(prev);
+
+      /* ---- transient feedback (muzzle flash, damage) ---- */
+      const gu = this.gradePass.material.uniforms;
+      gu.uTime.value = this.elapsed;
+      gu.uImpact.value = this.feedback.impact;
+      gu.uFlash.value = this.feedback.flash;
+      if (this.bloom.enabled) {
+        const base = this.quality === "ultra" ? 0.5 : this.quality === "high" ? 0.42 : 0.3;
+        // a short, bounded lift: sustained automatic fire must not wash the frame out
+        this.bloom.strength = base * this.fx.bloom * (1 + Math.min(1, this.feedback.flash) * 0.32);
+      }
 
       if (this.aoPass.enabled) {
         this.aoPass.renderToTarget(r);
@@ -790,6 +1075,13 @@ export class Post {
         }
       }
       this.composer.render(dt);
+
+      // remember this frame's camera for the next motion blur reprojection
+      PREV_TMP.copy(this.camera.projectionMatrix).multiply(this.camera.matrixWorldInverse);
+      this.prevViewProj.copy(PREV_TMP);
+      this.prevCamPos.copy(this.camera.position);
+      this.hasPrev = true;
+      this.elapsed += dt;
       return true;
     } catch (err) {
       console.warn("post-processing disabled:", err);
@@ -812,6 +1104,8 @@ export class Post {
     this.rayBlurPass.dispose();
     this.rayBlurPass2.dispose();
     this.rayCompose.dispose();
+    this.dofPass.dispose();
+    this.motionBlurPass.dispose();
     this.aoPass.dispose();
     this.aoBlurPass.dispose();
     this.bloom.dispose();

@@ -14,7 +14,7 @@ import { makeSoldier, makeWeapon, HIP_Y, LEG_Y, type SoldierParts } from "./mode
 import { makeGrenade } from "./props";
 import { setupSky, makeSkyDome, SUN_DIR, type SkyDome, type SkyEnv } from "./sky";
 import { Atmosphere } from "./atmosphere";
-import { AirDust, BillboardField, SmokePool } from "./particles";
+import { AirDust, BillboardField, SmokePool, SparksPool } from "./particles";
 import { bulletHoleTex, burlapTex, cloneTex, flashTex, scorchTex, setTextureAnisotropy, softCircleTex } from "./textures";
 import { decalMaterial } from "./materials";
 import { sound } from "./audio";
@@ -218,7 +218,14 @@ export class Game {
   private mist: BillboardField | null = null;
   private debris: BillboardField | null = null;
   private smoke!: SmokePool;
+  private sparks!: SparksPool;
   private particleTier = "";
+  /** decaying camera shake magnitude (explosions, damage) */
+  private shake = 0;
+  /** decaying muzzle flash feedback for the bloom / grade lift */
+  private flashFx = 0;
+  private focusDist = 30;
+  private focusTick = 0;
   private envUpdate: ((dt: number) => void) | null = null;
   private muzzleLight!: THREE.PointLight;
   private impacts: THREE.Mesh[] = [];
@@ -292,6 +299,8 @@ export class Game {
     // ambient particle layers + the pooled smoke used by weapons and impacts
     this.smoke = new SmokePool(280);
     this.scene.add(this.smoke.points);
+    this.sparks = new SparksPool(520);
+    this.scene.add(this.sparks.points);
     this.setupParticles(settings.quality);
 
     // world space muzzle flash light, always present so no shader recompiles
@@ -345,8 +354,9 @@ export class Game {
     this.vmScene.add(bounce);
     this.vmScene.add(this.vm);
     this.vm.add(this.vmHolder);
+    // HDR tint so the flash blooms instead of clipping to a flat white blob
     this.flash = new THREE.Sprite(new THREE.SpriteMaterial({
-      map: flashTex(), color: 0xffe2ae, transparent: true, opacity: 0.95,
+      map: flashTex(), color: new THREE.Color(0xffe2ae).multiplyScalar(2.6), transparent: true, opacity: 0.95,
       blending: THREE.AdditiveBlending, depthWrite: false, depthTest: false,
     }));
     this.flash.scale.setScalar(0.4);
@@ -521,6 +531,7 @@ export class Game {
     this.setupParticles(q);
     this.resize();
     this.setupPost();
+    this.post?.updateFx(s.fx);
   }
 
   /** build / reconfigure the HDR post-processing chain */
@@ -869,6 +880,9 @@ export class Game {
     this.time += dt;
     this.hitT = Math.max(0, this.hitT - dt);
     this.damageT = Math.max(0, this.damageT - dt);
+    // feedback decays: shake and the muzzle flash lift on the grade
+    this.shake = Math.max(0, this.shake - dt * 2.4);
+    this.flashFx *= Math.exp(-dt * 15);
     // weather first: it sets the wind scale the foliage and particles read
     this.atmo.update(dt);
     updateWind(dt);
@@ -1140,6 +1154,7 @@ export class Game {
     this.muzzleLight.position.copy(this.eyePos()).addScaledVector(dir, 0.9);
     this.muzzleLight.position.y -= 0.12;
     this.muzzleLight.intensity = 30;
+    this.flashFx = Math.min(1.5, this.flashFx + 0.95);
     // a short puff of burnt powder, drifting with the wind
     this.smoke.spawnMuzzle(this.muzzleLight.position, dir);
     this.kick += w.recoil * (this.zoomed ? 0.8 : 1);
@@ -1176,6 +1191,7 @@ export class Game {
         dmg -= absorbed;
       }
       this.damageT = 0.5;
+      this.shake = Math.min(1, this.shake + 0.5);
       sound.hurt();
     }
     if (a !== this.me && a.parts) {
@@ -1738,7 +1754,10 @@ export class Game {
   }
 
   private explode(p: THREE.Vector3, mine: boolean) {
-    sound.explosion(p.distanceTo(this.me.pos));
+    const dist = p.distanceTo(this.me.pos);
+    sound.explosion(dist);
+    // distance attenuated blast shake: felt, never disorienting
+    if (dist < 18) this.shake = Math.min(1, Math.max(this.shake, clamp01(1 - dist / 18) * 0.85));
 
     // fireball core
     const fire = new THREE.Sprite(new THREE.SpriteMaterial({
@@ -1781,24 +1800,18 @@ export class Game {
     this.fx.push({ objs: [line], mat, life: 0.06, max: 0.06, vels: null });
   }
 
-  private sparkGeo = new THREE.BoxGeometry(0.05, 0.05, 0.05);
-
+  /** impact sparks: pooled, additive and HDR so hot fragments bloom */
   private spawnSparks(p: THREE.Vector3, color: number, n: number, power = 3) {
-    const mat = new THREE.MeshBasicMaterial({
-      color, transparent: true, opacity: 1,
-      blending: THREE.AdditiveBlending, depthWrite: false,
+    const blood = color === 0xb91c1c;
+    this.sparks.spawn(p, n, {
+      color,
+      speed: power * (blood ? 0.7 : 1),
+      heat: blood ? 1.15 : 2.6,
+      size: [0.012, 0.032],
+      life: blood ? [0.2, 0.45] : [0.26, 0.62],
+      up: blood ? 0.05 : 0.4,
+      gravity: blood ? 4.5 : 9.5,
     });
-    const objs: THREE.Object3D[] = [];
-    const vels: THREE.Vector3[] = [];
-    for (let i = 0; i < n; i++) {
-      const m = new THREE.Mesh(this.sparkGeo, mat);
-      m.position.copy(p);
-      m.scale.setScalar(rand(0.45, 1.5));
-      this.scene.add(m);
-      objs.push(m);
-      vels.push(new THREE.Vector3(rand(-1, 1), rand(-0.2, 1.5), rand(-1, 1)).multiplyScalar(power));
-    }
-    this.fx.push({ objs, mat, life: 0.45, max: 0.45, vels });
   }
 
   private addImpact(p: THREE.Vector3) {
@@ -1849,7 +1862,9 @@ export class Game {
   // =============== render & HUD ===============
   private render() {
     const w = WEAPONS[this.weaponId];
-    const fov = this.zoomed && w.zoomFov ? w.zoomFov : this.settings.fov;
+    // sprinting opens the lens a little: reads as speed without touching aim
+    const sprint = clamp01((this.vel.length() - 4.2) / 1.8) * 3.4;
+    const fov = (this.zoomed && w.zoomFov ? w.zoomFov : this.settings.fov) + sprint;
     if (Math.abs(this.camera.fov - fov) > 0.01) {
       this.camera.fov = damp(this.camera.fov, fov, 13, this.dt);
       this.camera.updateProjectionMatrix();
@@ -1870,10 +1885,18 @@ export class Game {
       eye.y + bobY - land * 0.08,
       eye.z - sy * bobX,
     );
+    // shake: a fast, tiny oscillation layered under the player's own aim so it
+    // never fights input and never exceeds a degree or so
+    const sh = this.shake * this.shake;
+    const st = this.time * 47;
+    if (sh > 0.0001) {
+      this.camera.position.x += Math.cos(st * 3.1) * 0.013 * sh;
+      this.camera.position.y += Math.sin(st * 2.7) * 0.013 * sh;
+    }
     this.camera.rotation.set(
-      this.pitch + this.kick + land * 0.028,
-      this.yaw,
-      this.me.alive ? this.camRoll : 0.5,
+      this.pitch + this.kick + land * 0.028 + (sh > 0.0001 ? Math.sin(st * 1.7) * 0.017 * sh : 0),
+      this.yaw + (sh > 0.0001 ? Math.cos(st * 2.3) * 0.017 * sh : 0),
+      (this.me.alive ? this.camRoll : 0.5) + (sh > 0.0001 ? Math.sin(st * 1.3) * 0.022 * sh : 0),
       "YXZ",
     );
 
@@ -1989,6 +2012,23 @@ export class Game {
     }
     SMOKE_TMP.copy(WIND_TMP).multiplyScalar(0.5);
     this.smoke.update(this.dt, SMOKE_TMP, projScale, 0.66);
+    this.sparks.update(this.dt, projScale);
+
+    if (this.post) {
+      // depth of field focuses on whatever the crosshair is pointing at, and a
+      // scoped shot stays crisp so the optics never cost clarity
+      if ((this.focusTick = (this.focusTick + 1) % 3) === 0) {
+        const hit = rayMap(this.eyePos(), this.lookDir(), 90);
+        // never focus closer than 10 m: a wall right in front of the player must
+        // not throw the whole street out of focus
+        this.focusDist = Number.isFinite(hit) ? Math.min(Math.max(hit, 10), 90) : 55;
+      }
+      this.post.setFocus(this.focusDist, this.zoomed ? 0.3 : 1 + this.adsAmt * 0.35);
+      this.post.setFeedback({
+        flash: Math.min(1, this.flashFx),
+        impact: this.damageT > 0 ? clamp01(this.damageT / 0.5) : 0,
+      });
+    }
 
     this.post?.setLook({
       fogColor: look.fogColor,
@@ -2099,6 +2139,7 @@ export class Game {
     this.mist?.dispose();
     this.debris?.dispose();
     this.smoke?.dispose();
+    this.sparks?.dispose();
     this.scene.traverse((o) => {
       const m = o as THREE.Mesh;
       m.geometry?.dispose?.();

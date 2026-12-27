@@ -291,6 +291,178 @@ export class BillboardField {
 }
 
 /* ------------------------------------------------------------------ *
+ * sparks and debris chips — one pooled additive point buffer
+ * ------------------------------------------------------------------ */
+
+const SPARK_VERT = /* glsl */ `
+attribute float aLife;   // 1 = fresh .. 0 = dead
+attribute float aSize;   // metres
+attribute vec3 aColor;   // HDR, so hot sparks bloom
+uniform float uProjScale;
+varying float vLife;
+varying vec3 vColor;
+
+void main() {
+  vec4 mv = viewMatrix * vec4(position, 1.0);
+  gl_Position = projectionMatrix * mv;
+  float dist = max(-mv.z, 0.06);
+  vLife = aLife;
+  vColor = aColor;
+  gl_PointSize = clamp(aSize * uProjScale / dist, 1.0, 26.0);
+}
+`;
+
+const SPARK_FRAG = /* glsl */ `
+precision highp float;
+varying float vLife;
+varying vec3 vColor;
+
+void main() {
+  if (vLife <= 0.001) discard;
+  vec2 d = gl_PointCoord * 2.0 - 1.0;
+  float r2 = dot(d, d);
+  if (r2 > 1.0) discard;
+  float a = 1.0 - r2;
+  a *= a;
+  // hot core that cools as the spark dies
+  vec3 col = vColor * (0.45 + 0.55 * vLife);
+  gl_FragColor = vec4(col, a * min(1.0, vLife * 2.2));
+}
+`;
+
+export interface SparkSpawn {
+  speed?: number;
+  color?: number;
+  /** HDR multiplier on the colour */
+  heat?: number;
+  size?: [number, number];
+  life?: [number, number];
+  spread?: number;
+  up?: number;
+  gravity?: number;
+}
+
+export class SparksPool {
+  readonly points: THREE.Points;
+  private mat: THREE.ShaderMaterial;
+  private cap: number;
+  private pos: Float32Array;
+  private vel: Float32Array;
+  private life: Float32Array;
+  private maxLife: Float32Array;
+  private aSize: Float32Array;
+  private aLife: Float32Array;
+  private aColor: Float32Array;
+  private col: THREE.Color;
+  private geo: THREE.BufferGeometry;
+  private head = 0;
+
+  constructor(capacity = 520) {
+    this.cap = capacity;
+    this.pos = new Float32Array(capacity * 3);
+    this.vel = new Float32Array(capacity * 3);
+    this.life = new Float32Array(capacity);
+    this.maxLife = new Float32Array(capacity).fill(1);
+    this.aSize = new Float32Array(capacity);
+    this.aLife = new Float32Array(capacity);
+    this.aColor = new Float32Array(capacity * 3);
+    this.col = new THREE.Color();
+    for (let i = 0; i < capacity; i++) this.pos[i * 3 + 1] = -1000;
+
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute("position", new THREE.BufferAttribute(this.pos, 3));
+    geo.setAttribute("aLife", new THREE.BufferAttribute(this.aLife, 1));
+    geo.setAttribute("aSize", new THREE.BufferAttribute(this.aSize, 1));
+    geo.setAttribute("aColor", new THREE.BufferAttribute(this.aColor, 3));
+    geo.boundingSphere = new THREE.Sphere(new THREE.Vector3(), 1e6);
+    this.geo = geo;
+
+    this.mat = new THREE.ShaderMaterial({
+      name: "Sparks",
+      vertexShader: SPARK_VERT,
+      fragmentShader: SPARK_FRAG,
+      uniforms: { uProjScale: { value: 800 } },
+      transparent: true,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+    });
+    this.points = new THREE.Points(geo, this.mat);
+    this.points.frustumCulled = false;
+    this.points.renderOrder = 6;
+  }
+
+  spawn(p: THREE.Vector3, count: number, o: SparkSpawn = {}) {
+    const speed = o.speed ?? 3;
+    const heat = o.heat ?? 2.4;
+    const [s0, s1] = o.size ?? [0.012, 0.03];
+    const [l0, l1] = o.life ?? [0.28, 0.6];
+    const spread = o.spread ?? 0.06;
+    const up = o.up ?? 0.35;
+    this.col.set(o.color ?? 0xffcf7a).multiplyScalar(heat);
+    for (let i = 0; i < count; i++) {
+      const idx = this.head;
+      this.head = (this.head + 1) % this.cap;
+      const i3 = idx * 3;
+      this.pos[i3] = p.x + (RAND() - 0.5) * spread;
+      this.pos[i3 + 1] = p.y + (RAND() - 0.5) * spread;
+      this.pos[i3 + 2] = p.z + (RAND() - 0.5) * spread;
+      const a = RAND() * Math.PI * 2;
+      const s = speed * (0.35 + RAND() * 0.9);
+      this.vel[i3] = Math.cos(a) * s;
+      this.vel[i3 + 1] = (up + RAND() * 0.9) * s;
+      this.vel[i3 + 2] = Math.sin(a) * s;
+      const life = l0 + RAND() * (l1 - l0);
+      this.life[idx] = life;
+      this.maxLife[idx] = life;
+      this.aSize[idx] = s0 + RAND() * (s1 - s0);
+      this.aLife[idx] = 1;
+      this.aColor[i3] = this.col.r;
+      this.aColor[i3 + 1] = this.col.g;
+      this.aColor[i3 + 2] = this.col.b;
+    }
+  }
+
+  update(dt: number, projScale: number, gravity = 9.5) {
+    const { pos, vel, life, maxLife } = this;
+    const drag = Math.exp(-dt * 1.4);
+    for (let i = 0; i < this.cap; i++) {
+      if (life[i] <= 0) continue;
+      life[i] -= dt;
+      const i3 = i * 3;
+      vel[i3 + 1] -= gravity * dt;
+      vel[i3] *= drag;
+      vel[i3 + 1] *= drag;
+      vel[i3 + 2] *= drag;
+      pos[i3] += vel[i3] * dt;
+      pos[i3 + 1] += vel[i3 + 1] * dt;
+      pos[i3 + 2] += vel[i3 + 2] * dt;
+      // sparks that reach the ground settle instead of sinking through it
+      if (pos[i3 + 1] < 0.02) {
+        pos[i3 + 1] = 0.02;
+        vel[i3 + 1] = Math.abs(vel[i3 + 1]) * 0.18;
+        vel[i3] *= 0.5;
+        vel[i3 + 2] *= 0.5;
+      }
+      this.aLife[i] = Math.max(0, life[i]) / maxLife[i];
+      if (life[i] <= 0) {
+        pos[i3 + 1] = -1000;
+        this.aLife[i] = 0;
+      }
+    }
+    (this.geo.attributes.position as THREE.BufferAttribute).needsUpdate = true;
+    (this.geo.attributes.aLife as THREE.BufferAttribute).needsUpdate = true;
+    (this.geo.attributes.aSize as THREE.BufferAttribute).needsUpdate = true;
+    (this.geo.attributes.aColor as THREE.BufferAttribute).needsUpdate = true;
+    this.mat.uniforms.uProjScale.value = projScale;
+  }
+
+  dispose() {
+    this.geo.dispose();
+    this.mat.dispose();
+  }
+}
+
+/* ------------------------------------------------------------------ *
  * smoke — one pooled point buffer for muzzle, impacts and explosions
  * ------------------------------------------------------------------ */
 

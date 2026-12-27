@@ -130,6 +130,12 @@ All batched, all cheap:
   growth, buoyancy, wind drag, turbulence and a ragged soft edge. Muzzle puffs,
   impact dust along the surface normal, explosion columns and footsteps all draw
   from it, so a firefight costs one draw call instead of dozens of sprites.
+* **Sparks and debris chips** — a second pooled point buffer (520 particles, one
+  draw call) with ballistic motion, drag, gravity, a ground bounce and cooling:
+  colour is authored above 1.0 so hot fragments genuinely bloom, while the red
+  blood mist from body hits is spawned cooler, slower and shorter lived. Wall
+  hits, body hits and explosions all draw from the same pool instead of
+  allocating a mesh and a material per burst.
 
 Everything is trimmed by quality tier (240-1600 dust motes, no clouds on `low`,
 god rays and SMAA on `high`/`ultra`).
@@ -155,9 +161,12 @@ scene + viewmodel → HDR target (MSAA, depth texture)
                   → SSAO (half res) → depth-aware blur
                   → composite: AO × scene, then aerial perspective
                   → god rays (mask + 2 radial blurs, quarter res)
-                  → SSR (ultra) → bloom
+                  → SSR (ultra)
+                  → depth of field (background gather)
+                  → camera motion blur (per-pixel reprojection)
+                  → bloom
                   → ACES tone map + sRGB (OutputPass)
-                  → grade (curve, split tone, tint, vignette)
+                  → grade (curve, split tone, tint, vignette, CA, grain, feedback)
                   → SMAA / FXAA → canvas
 ```
 
@@ -181,6 +190,31 @@ It is restricted to the `ultra` preset because it is the most expensive pass
 here; on the other tiers metal and glass still reflect through the PMREM
 environment map.
 
+### Camera motion blur
+`MOTION_BLUR_FRAG` rebuilds every pixel's world position from the depth buffer
+and projects it with **last frame's view-projection matrix** — so the smear
+comes from real camera movement (translation *and* rotation) rather than from a
+blanket radial blur. Each pixel is then sampled along its own velocity vector
+with 8 taps, and a tap is discarded when the depth ratio between it and the
+centre pixel falls below 0.72, which stops geometry from ghosting through
+silhouettes. Sky pixels are reprojected as points at infinity along their view
+ray, so panning across the sky smears correctly instead of exploding through
+the far plane. The vector length is clamped (2.8 % of the frame) so a whip turn,
+a respawn or a scene cut can never smear the screen, and any frame where the
+camera jumps more than 2.5 m skips reprojection entirely. The view model is
+rigidly attached to the camera, so it reprojects to zero velocity and stays
+perfectly sharp — the blur is a camera effect, not a weapon effect.
+
+### Depth of field
+`DOF_FRAG` is a single-pass golden-angle gather (12 taps) driven by the
+crosshair: the engine ray-casts the map every third frame and focuses the lens
+on whatever the player is aiming at, so the background falls away while
+everything from the muzzle to the target stays readable. The circle of
+confusion is **background-biased** — surfaces nearer than the focus plane get a
+CoC of zero — and a tap only contributes when it is out of focus too, so sharp
+foreground is never dragged into the blur. Aiming down sights tightens the
+aperture, and a scoped shot drops it to 0.3 so the optic never costs clarity.
+
 ### HDR, bloom and grading
 Emissives are authored **above 1.0 in linear space** (`glow()` in
 `materials.ts`), so `UnrealBloomPass` grows halos around lanterns, muzzle
@@ -188,6 +222,22 @@ flashes and fire while ordinary lit surfaces stay crisp. Tone mapping moved
 from the renderer into `OutputPass` (ACES + sRGB), and a final display-referred
 grade adds a soft S-curve, cool shadows / warm highlights and a gentle vignette
 so the image reads like a graded frame instead of a raw render.
+
+The grade also carries the **lens and the feedback**:
+
+* **lateral chromatic aberration** that grows toward the edges (weighted by the
+  squared radius, so the centre of the frame — where the crosshair and the
+  target are — stays clean) and spikes on damage;
+* **film grain**, luminance-weighted so highlights stay clean, with a per-frame
+  hash and a 1/255 dither that removes banding from the sky and the haze
+  gradients;
+* **muzzle flash lift**: the bloom strength and the whole frame warm up for a
+  few frames after each shot;
+* **damage punch**: a hot red wash, a tightening vignette and the CA spike,
+  all decaying with the same timer as the health vignette;
+* **camera shake**: a sub-degree, fast oscillation on top of the player's own
+  aim, distance-attenuated for explosions and triggered on taking damage. It is
+  layered *after* the aim so it never fights input.
 
 ### Anti-aliasing
 The HDR target is multisampled (4× up to ~2 MP, 2× up to ~4.6 MP, off above
@@ -220,13 +270,36 @@ use physical decay (`PointLight(…, distance 16, decay 2)`). Sun colour and
 intensity, fill, environment intensity and exposure are driven by the weather
 model in `atmosphere.ts`, so the lighting changes with the air.
 
+### Effect settings and presets
+Every effect has its own switch or slider in **تنظیمات → تصویر** (Settings →
+Video) and every one of them defaults from the quality preset, so a player can
+run the `ultra` chain with the motion blur off, or `medium` with the DOF on:
+
+| setting | type | what it does |
+| --- | --- | --- |
+| `motionBlur` | 0–1 | camera motion blur strength (off = pass skipped) |
+| `dof` | 0–1 | background blur radius and aperture (off = pass skipped) |
+| `bloom` | 0–1 | HDR bloom multiplier (off = pass skipped) |
+| `grain` | 0–1 | film grain amount |
+| `ssao` | on/off | ambient occlusion term |
+| `ssr` | on/off | screen-space reflections |
+| `rays` | on/off | volumetric sun shafts |
+| `lens` | on/off | chromatic aberration |
+| `grade` | on/off | colour grading (curve, split tone, tint) |
+
+Picking a tier button applies `withQuality(settings, tier)`, which copies that
+tier's `FX_PRESETS` entry into `settings.fx`; the individual controls then patch
+single keys on top of it. A disabled pass is removed from the chain
+(`pass.enabled = false`), not just faded out, so switching one off actually
+returns the fill rate. `low` disables the whole chain regardless of the flags.
+
 ### Cost and fallbacks
-| preset | HDR chain | SSAO | SSR | bloom | grade | AA | shadow map |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| low | – (direct render) | – | – | – | – | – | 1024, no IBL |
-| medium | ✓ | – | – | ✓ | – | FXAA | 1024 |
-| high | ✓ | ✓ | – | ✓ | ✓ | MSAA + SMAA | 2048 |
-| ultra | ✓ | ✓ | ✓ | ✓ | ✓ | MSAA + SMAA | 4096 |
+| preset | HDR chain | SSAO | SSR | rays | DOF | motion blur | bloom | grade | AA | shadow map |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| low | – (direct render) | – | – | – | – | – | – | – | – | 1024, no IBL |
+| medium | ✓ | – | – | – | – | 0.28 | 0.70 | lens only | FXAA | 1024 |
+| high | ✓ | ✓ | – | ✓ | 0.30 | 0.50 | 0.85 | ✓ | MSAA + SMAA | 2048 |
+| ultra | ✓ | ✓ | ✓ | ✓ | 0.50 | 0.68 | 1.00 | ✓ | MSAA + SMAA | 4096 |
 
 If the driver cannot provide float render targets, or anything in the chain
 throws, `Post` reports it, the engine switches back to the plain forward path

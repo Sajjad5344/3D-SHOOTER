@@ -1,5 +1,5 @@
 import { useEffect, useState, type ReactNode } from "react";
-import { ACTION_NAMES, DEFAULT_SETTINGS, keyLabel, type Action, type Quality, type Settings } from "../game/settings";
+import { ACTION_NAMES, DEFAULT_SETTINGS, keyLabel, withQuality, type Action, type FxSettings, type Quality, type Settings } from "../game/settings";
 import { Btn } from "./ui";
 
 interface Props { settings: Settings; onChange: (s: Settings) => void; onClose: () => void }
@@ -48,6 +48,27 @@ export default function SettingsPanel({ settings, onChange, onClose }: Props) {
       <span className="w-14 text-left text-amber-300">{fmt(settings[k])}</span>
     </Row>
   );
+  const setFx = <K extends keyof FxSettings>(k: K, v: FxSettings[K]) =>
+    onChange({ ...settings, fx: { ...settings.fx, [k]: v } });
+  const fxSlider = (label: string, k: "motionBlur" | "dof" | "bloom" | "grain") => (
+    <Row label={label}>
+      <input
+        type="range" min={0} max={1} step={0.05} value={settings.fx[k]}
+        onChange={(e) => setFx(k, Number(e.target.value))}
+        className="w-48 accent-amber-500" dir="ltr"
+      />
+      <span className="w-14 text-left text-amber-300">
+        {settings.fx[k] === 0 ? "خاموش" : Math.round(settings.fx[k] * 100) + "%"}
+      </span>
+    </Row>
+  );
+  const fxToggle = (label: string, k: "ssao" | "ssr" | "rays" | "lens" | "grade") => (
+    <Row label={label}>
+      <Btn className="w-28 !py-1" variant={settings.fx[k] ? "primary" : "ghost"} onClick={() => setFx(k, !settings.fx[k])}>
+        {settings.fx[k] ? "روشن" : "خاموش"}
+      </Btn>
+    </Row>
+  );
   const toggle = (label: string, k: "invertY" | "showFps" | "showRadar") => (
     <Row label={label}>
       <Btn className="w-28 !py-1" variant={settings[k] ? "primary" : "ghost"} onClick={() => set(k, !settings[k])}>{settings[k] ? "روشن" : "خاموش"}</Btn>
@@ -71,18 +92,31 @@ export default function SettingsPanel({ settings, onChange, onClose }: Props) {
             <Row label="کیفیت گرافیک">
               <div className="flex gap-1">
                 {QUALITY.map(([q, n]) => (
-                  <Btn key={q} className="!px-3 !py-1 text-sm" variant={settings.quality === q ? "primary" : "ghost"} onClick={() => set("quality", q)}>{n}</Btn>
+                  <Btn key={q} className="!px-3 !py-1 text-sm" variant={settings.quality === q ? "primary" : "ghost"} onClick={() => onChange(withQuality(settings, q))}>{n}</Btn>
                 ))}
               </div>
             </Row>
             <div className="px-1 text-[11px] leading-relaxed opacity-60">
               {settings.quality === "ultra"
-                ? "HDR + SSAO + بازتاب فضای صفحه (SSR) + بلوم + سایه نرم + SMAA"
+                ? "HDR + SSAO + SSR + بلوم + موشن‌بلور + عمق میدان + نورهای حجمی + SMAA"
                 : settings.quality === "high"
-                  ? "HDR + SSAO + بلوم + سایه نرم + SMAA"
+                  ? "HDR + SSAO + بلوم + موشن‌بلور + عمق میدان + نورهای حجمی + SMAA"
                   : settings.quality === "medium"
-                    ? "HDR + بلوم + FXAA"
+                    ? "HDR + بلوم + موشن‌بلور سبک + FXAA"
                     : "رندر مستقیم بدون افکت پس‌پردازش"}
+              {" — هر افکت را می‌توانید جداگانه خاموش کنید."}
+            </div>
+            <div className="mt-2 rounded-xl border border-white/10 bg-black/20 p-2">
+              <div className="mb-1 px-1 text-xs font-bold text-amber-300">افکت‌های تصویری</div>
+              {fxSlider("موشن بلور", "motionBlur")}
+              {fxSlider("عمق میدان (DOF)", "dof")}
+              {fxSlider("بلوم / HDR", "bloom")}
+              {fxSlider("نویز فیلم (Grain)", "grain")}
+              {fxToggle("سایه محیطی (SSAO)", "ssao")}
+              {fxToggle("بازتاب صفحه (SSR)", "ssr")}
+              {fxToggle("نورهای حجمی (God rays)", "rays")}
+              {fxToggle("اعوجاج رنگی و وینیت", "lens")}
+              {fxToggle("گریڈینگ رنگ", "grade")}
             </div>
             {slider("روشنایی (Brightness)", "brightness", 0.5, 1.8, 0.05, (v) => Math.round(v * 100) + "%")}
             {slider("میدان دید (FOV)", "fov", 60, 100, 1, (v) => v + "°")}
