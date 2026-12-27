@@ -17,6 +17,62 @@ weapon · `Tab` scoreboard (all rebindable in Settings).
 
 ---
 
+## Animation system
+
+Everything that moves is driven procedurally from the simulation state, so
+animations stay in sync with gameplay instead of playing on a timer. All the
+curve math lives in `src/game/anim.ts` as pure functions (damped springs,
+noise, easing, gait solving) which makes it frame-rate independent and testable
+outside the browser.
+
+### Characters — `soldierPose()`
+Each soldier is a small rig: pelvis → spine → neck, hip and knee joints per leg.
+The pose solver blends five layers by weight:
+
+* **idle** – breathing, a slow weight shift, knee softening, head drift
+* **locomotion** – the gait phase advances with *distance travelled*, so the
+  feet never skate; thigh swing and pelvis roll scale with speed, the knees flex
+  through the swing phase and straighten at contact, and the shoulders counter
+  rotate against the hips
+* **crouch / airborne** – separate blends that fold or tuck the legs
+* **reactions** – hit flinches (torso recoil, head snap) and rifle kick per shot
+* **death** – knees buckle, the body folds and tips over with an eased fall
+
+Head look-at is solved from the bot's live aim target (clamped and damped), so
+enemies actually watch what they shoot at. Feet are planted by a two-bone
+forward-kinematics solve: the pelvis and leg roots are lowered or raised until
+the lowest boot corner touches the ground, which produces the natural
+double-support bob for free and keeps crouch and death poses grounded.
+
+### First person weapon — `viewPose()`
+One pose is composed from: hip position, a figure-eight walk bob, **look sway**
+(the weapon lags behind the camera using the smoothed mouse velocity), a
+spring-driven recoil kick, an ADS blend, a reload animation (dip, roll, magazine
+out, insert punch), a draw/holster arc when switching slots, crouch/jump
+offsets, a landing dip, and the knife swing arc. A detachable magazine prop and
+the support hand follow the reload timings.
+
+Firing also spawns a brass casing with a small ballistic sim (pooled, bounces off
+the floor), a randomised muzzle flash sprite and a world light pulse.
+
+### Camera
+Subtle head bob (vertical at twice the stride rate, lateral once), a roll that
+leans into strafes, a damped landing dip scaled by fall speed, aim-in FOV
+smoothing and recoil kick that both the camera and the aim ray share.
+
+### Environment — wind, cloth, particles
+`wind` is a global gust envelope that drives a **vertex shader patch**
+(`windMaterial`) applied to grass, shrubs and palms, so the vegetation sways on
+the GPU for free — amplitude grows with vertex height, palms bend from the base
+so the crown stays attached to the trunk. Flags on the walls are small
+CPU-animated cloth grids pinned at the pole edge. Dust motes drift with the wind
+direction and gusts, and the lantern glass flickers with per-lantern phases.
+
+Cost: characters went from 9 to 19 draw calls each for a fully articulated
+rig, and the world stayed at ~51 static meshes thanks to the merged batching.
+
+---
+
 ## Visual overhaul
 
 The gameplay, physics, networking, AI, economy and controls are untouched. What

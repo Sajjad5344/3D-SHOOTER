@@ -509,12 +509,59 @@ export function makeWeapon(id: string): THREE.Group {
  * soldiers
  * ------------------------------------------------------------------ */
 
+/** rest height of the pelvis pivot above the actor's feet */
+export const HIP_Y = 0.86;
+/** rest height of the hip joints (leg roots) */
+export const LEG_Y = 0.85;
+
 export interface SoldierParts {
   group: THREE.Group;
+  /** pelvis pivot — carries the weight shift and the hip bob */
+  hip: THREE.Group;
+  /** chest pivot — lean, counter-rotation and breathing */
+  spine: THREE.Group;
+  /** neck pivot — bots actually look at what they are shooting */
+  head: THREE.Group;
   legL: THREE.Group;
   legR: THREE.Group;
+  kneeL: THREE.Group;
+  kneeR: THREE.Group;
   gunHolder: THREE.Group;
   setWeapon: (id: string) => void;
+}
+
+/**
+ * Merged geometry per body part is built once and shared by every soldier of
+ * the same team, so spawning a wave costs no vertex work and all instances
+ * point at the same buffers.
+ */
+const partCache = new Map<string, { geo: THREE.BufferGeometry; mat: THREE.Material }[]>();
+
+function partSet(key: string, build: (m: Merger) => void) {
+  const hit = partCache.get(key);
+  if (hit) return hit;
+  const m = new Merger();
+  build(m);
+  const holder = m.finish(new THREE.Group(), true, true);
+  const out: { geo: THREE.BufferGeometry; mat: THREE.Material }[] = [];
+  for (const child of holder.children) {
+    const me = child as THREE.Mesh;
+    if (!me.isMesh) continue;
+    out.push({ geo: me.geometry, mat: me.material as THREE.Material });
+  }
+  partCache.set(key, out);
+  return out;
+}
+
+function part(key: string, build: (m: Merger) => void) {
+  const g = new THREE.Group();
+  for (const p of partSet(key, build)) {
+    const me = new THREE.Mesh(p.geo, p.mat);
+    me.castShadow = true;
+    me.receiveShadow = true;
+    g.add(me);
+  }
+  return g;
 }
 
 /** camo fabric tinted per team / per enemy type */
@@ -560,100 +607,105 @@ export function makeSoldier(color: number, name?: string, scale = 1): SoldierPar
   const pants = pantsMat();
   const gear = gearMat();
   const skin = skinMat();
+  const visor = visorMat();
 
-  /* ---- torso ---- */
-  const torso = new Merger();
-  // chest / abdomen
-  torso.addBox(0.42, 0.34, 0.25, uniform, { y: 1.32 }, 3);
-  torso.addBox(0.38, 0.2, 0.24, uniform, { y: 1.11 }, 3);
-  // plate carrier
-  torso.addBox(0.44, 0.3, 0.3, gear, { y: 1.3 }, 3);
-  torso.addBox(0.3, 0.1, 0.32, gear, { y: 1.22 }, 3.4);
-  // pouches
-  for (const x of [-0.12, 0, 0.12]) {
-    torso.addBox(0.1, 0.12, 0.06, gear, { x, y: 1.22, z: 0.17 }, 4);
-  }
-  torso.addBox(0.12, 0.1, 0.05, gear, { x: 0.16, y: 1.36, z: -0.17 }, 4);
-  // shoulder straps
-  for (const x of [-0.14, 0.14]) torso.addBox(0.1, 0.22, 0.34, gear, { x, y: 1.42 }, 3.4);
-  // team patch on the chest
-  torso.addBox(0.11, 0.07, 0.02, uniform, { x: -0.13, y: 1.42, z: 0.16 }, 5);
-  // belt + buckle
-  torso.addBox(0.42, 0.06, 0.27, gear, { y: 1.0 }, 3.4);
-  torso.addBox(0.07, 0.05, 0.03, steelDark(), { y: 1.0, z: 0.15 }, 5);
-  // canteen + radio + antenna
-  torso.addBox(0.1, 0.14, 0.08, gear, { x: 0.19, y: 1.02, z: -0.02 }, 4);
-  torso.addBox(0.09, 0.16, 0.07, gear, { x: -0.2, y: 1.24, z: -0.06 }, 4);
-  torso.addCyl(0.006, 0.006, 0.34, 5, steelDark(), { x: -0.22, y: 1.5, z: -0.06 });
+  /* ---- pelvis ---- */
+  const hip = new THREE.Group();
+  hip.position.set(0, HIP_Y, 0);
+  g.add(hip);
+  hip.add(
+    part("pelvis", (m) => {
+      m.addBox(0.38, 0.24, 0.27, pants, { y: -0.03 }, 3.4);
+      m.addBox(0.36, 0.12, 0.25, pants, { y: -0.17 }, 3.4);
+      m.addBox(0.42, 0.07, 0.29, gear, { y: 0.1 }, 3.4);
+      m.addBox(0.08, 0.05, 0.03, gear, { y: 0.1, z: -0.155 }, 5);
+      m.addBox(0.09, 0.15, 0.1, gear, { x: 0.2, y: -0.15, z: -0.02 }, 4);
+    }),
+  );
 
-  /* ---- head ---- */
-  torso.addBox(0.19, 0.2, 0.19, skin, { y: 1.61 }, 4);
-  // helmet shell
-  torso.add(new THREE.SphereGeometry(0.13, 14, 10, 0, Math.PI * 2, 0, Math.PI * 0.62), uniform, {
-    y: 1.66, sy: 0.95, sz: 1.05,
-  });
-  // helmet brim
-  torso.addCyl(0.135, 0.14, 0.02, 14, gear, { y: 1.635 }, 4);
-  // goggles on the helmet
-  torso.addBox(0.2, 0.045, 0.03, visorMat(), { y: 1.7, z: -0.115 }, 5);
-  // face: eyes + jaw shadow
-  torso.addBox(0.13, 0.03, 0.02, visorMat(), { y: 1.63, z: -0.1 }, 6);
-  torso.addBox(0.07, 0.03, 0.02, skin, { y: 1.565, z: -0.1 }, 6);
-  // neck
-  torso.addBox(0.09, 0.07, 0.09, skin, { y: 1.5 }, 5);
-
-  /* ---- arms: both hands meet on the weapon ---- */
-  const arm = (sx: number, reachX: number, reachZ: number) => {
-    // shoulder pad
-    torso.add(new THREE.SphereGeometry(0.075, 8, 6), uniform, { x: sx * 0.235, y: 1.4, sz: 1.2 });
-    // upper arm
-    torso.addBox(0.11, 0.24, 0.12, uniform, { x: sx * 0.245, y: 1.29, rz: sx * 0.06 }, 4);
-    // forearm angled from the elbow toward the grip / handguard
+  /* ---- chest, carrier and both arms ---- */
+  const spine = new THREE.Group();
+  spine.position.set(0, 0.07, 0);
+  hip.add(spine);
+  const arm = (m: Merger, sx: number, reachX: number, reachZ: number) => {
+    m.add(new THREE.SphereGeometry(0.075, 8, 6), uniform, { x: sx * 0.235, y: 0.47, sz: 1.2 });
+    m.addBox(0.11, 0.24, 0.12, uniform, { x: sx * 0.245, y: 0.36, rz: sx * 0.06 }, 4);
     const ex = sx * 0.25;
     const dx = reachX - ex;
     const dz = reachZ - 0.02;
     const len = Math.max(0.12, Math.hypot(dx, dz));
     const ang = Math.atan2(dx, dz);
-    torso.addBox(0.095, 0.1, len, uniform, {
-      x: ex + dx / 2, y: 1.225, z: 0.02 + dz / 2, ry: ang, rx: 0.12,
-    }, 4);
-    // glove
-    torso.addBox(0.085, 0.09, 0.1, gear, { x: reachX, y: 1.215, z: reachZ, ry: ang }, 5);
+    m.addBox(0.095, 0.1, len, uniform, { x: ex + dx / 2, y: 0.295, z: 0.02 + dz / 2, ry: ang, rx: 0.12 }, 4);
+    m.addBox(0.085, 0.09, 0.1, gear, { x: reachX, y: 0.285, z: reachZ, ry: ang }, 5);
   };
-  arm(1, 0.19, -0.3); // trigger hand
-  arm(-1, 0.05, -0.46); // support hand
+  spine.add(
+    part("chest" + color, (m) => {
+      m.addBox(0.38, 0.22, 0.24, uniform, { y: 0.17 }, 3);
+      m.addBox(0.42, 0.34, 0.25, uniform, { y: 0.38 }, 3);
+      m.addBox(0.44, 0.3, 0.3, gear, { y: 0.37 }, 3);
+      m.addBox(0.3, 0.1, 0.32, gear, { y: 0.29 }, 3.4);
+      for (const x of [-0.12, 0, 0.12]) m.addBox(0.1, 0.12, 0.06, gear, { x, y: 0.29, z: 0.17 }, 4);
+      m.addBox(0.12, 0.1, 0.05, gear, { x: 0.16, y: 0.43, z: -0.17 }, 4);
+      for (const x of [-0.14, 0.14]) m.addBox(0.1, 0.22, 0.34, gear, { x, y: 0.49 }, 3.4);
+      m.addBox(0.11, 0.07, 0.02, uniform, { x: -0.13, y: 0.49, z: 0.16 }, 5);
+      m.addBox(0.1, 0.14, 0.08, gear, { x: 0.19, y: 0.09, z: -0.02 }, 4);
+      m.addBox(0.09, 0.16, 0.07, gear, { x: -0.2, y: 0.31, z: -0.06 }, 4);
+      m.addCyl(0.006, 0.006, 0.34, 5, gunmetalDark(), { x: -0.22, y: 0.57, z: -0.06 });
+      m.addBox(0.09, 0.09, 0.09, skin, { y: 0.56 }, 5);
+      arm(m, 1, 0.19, -0.3);
+      arm(m, -1, 0.05, -0.46);
+    }),
+  );
 
+  /* ---- head ---- */
+  const head = new THREE.Group();
+  head.position.set(0, 0.6, 0);
+  spine.add(head);
+  head.add(
+    part("head" + color, (m) => {
+      m.addBox(0.19, 0.2, 0.19, skin, { y: 0.08 }, 4);
+      m.add(new THREE.SphereGeometry(0.13, 14, 10, 0, Math.PI * 2, 0, Math.PI * 0.62), uniform, {
+        y: 0.13, sy: 0.95, sz: 1.05,
+      });
+      m.addCyl(0.135, 0.14, 0.02, 14, gear, { y: 0.105 }, 4);
+      m.addBox(0.2, 0.045, 0.03, visor, { y: 0.17, z: -0.115 }, 5);
+      m.addBox(0.13, 0.03, 0.02, visor, { y: 0.1, z: -0.1 }, 6);
+      m.addBox(0.07, 0.03, 0.02, skin, { y: 0.035, z: -0.1 }, 6);
+    }),
+  );
 
-  const body = torso.finish(new THREE.Group(), true, true);
-  g.add(body);
-
-  /* ---- legs ---- */
-  const leg = (x: number) => {
-    const l = new THREE.Group();
-    l.position.set(x, 0.82, 0);
-    const m = new Merger();
-    // thigh
-    m.addBox(0.17, 0.36, 0.19, pants, { y: -0.19 }, 3.4);
-    // knee pad
-    m.addBox(0.15, 0.1, 0.16, gear, { y: -0.38, z: -0.01 }, 4);
-    // shin
-    m.addBox(0.15, 0.34, 0.17, pants, { y: -0.55 }, 3.4);
-    // thigh pouch
-    m.addBox(0.09, 0.12, 0.05, gear, { x: x > 0 ? 0.08 : -0.08, y: -0.26, z: 0.02 }, 4);
-    // boot
-    m.addBox(0.16, 0.14, 0.25, gear, { y: -0.74, z: -0.04 }, 3.6);
-    m.addBox(0.165, 0.04, 0.26, gear, { y: -0.68, z: -0.04 }, 4);
-    m.finish(l, true, true);
-    g.add(l);
-    return l;
+  /* ---- legs: hip + knee joints ---- */
+  const leg = (sx: number) => {
+    const thigh = new THREE.Group();
+    thigh.position.set(sx * 0.11, LEG_Y, 0);
+    g.add(thigh);
+    thigh.add(
+      part("thigh", (m) => {
+        m.addBox(0.17, 0.4, 0.19, pants, { y: -0.2 }, 3.4);
+        m.addBox(0.175, 0.06, 0.02, pants, { y: -0.13, z: -0.095 }, 6);
+      }),
+    );
+    const knee = new THREE.Group();
+    knee.position.set(0, -0.38, 0);
+    thigh.add(knee);
+    knee.add(
+      part("shin", (m) => {
+        m.addBox(0.15, 0.1, 0.16, gear, { y: -0.03, z: -0.01 }, 4);
+        m.addBox(0.09, 0.13, 0.05, gear, { x: sx * 0.09, y: -0.26, z: 0.01 }, 4);
+        m.addBox(0.15, 0.34, 0.17, pants, { y: -0.19 }, 3.4);
+        m.addBox(0.16, 0.14, 0.25, gear, { y: -0.4, z: -0.04 }, 3.6);
+        m.addBox(0.165, 0.04, 0.26, gear, { y: -0.34, z: -0.04 }, 4);
+      }),
+    );
+    return { thigh, knee };
   };
-  const legL = leg(-0.11);
-  const legR = leg(0.11);
+  const L = leg(-1);
+  const R = leg(1);
 
   /* ---- weapon holder ---- */
   const gunHolder = new THREE.Group();
-  gunHolder.position.set(0.18, 1.24, -0.45);
-  g.add(gunHolder);
+  gunHolder.position.set(0.18, 0.31, -0.45);
+  spine.add(gunHolder);
 
   g.scale.setScalar(scale);
   if (name) {
@@ -664,15 +716,19 @@ export function makeSoldier(color: number, name?: string, scale = 1): SoldierPar
   let current = "";
   return {
     group: g,
-    legL,
-    legR,
+    hip,
+    spine,
+    head,
+    legL: L.thigh,
+    legR: R.thigh,
+    kneeL: L.knee,
+    kneeR: R.knee,
     gunHolder,
     setWeapon(id: string) {
       if (id === current) return;
       current = id;
       gunHolder.clear();
       const w = makeWeapon(id);
-      // held weapons sit a little lower and point forward
       w.position.set(0, -0.02, 0.18);
       w.rotation.set(0, 0, 0.06);
       gunHolder.add(w);

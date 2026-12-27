@@ -7,12 +7,17 @@ import {
 import {
   DecalBatch, decalMaterialFor, distantScenery, dustMotes, grassField, makeAmmoBox,
   makeAwning, makeCrate, makeDrum, makeJerseyBarrier, makeLantern, makePallet, makePipe,
-  makePlanks, makeRubble, makeSandbagWall, makeTyre, makeWindow, mergeStatic, palmGrove,
+  makeFlag, makePlanks, makeRubble, makeSandbagWall, makeTyre, makeWindow, mergeStatic, palmGrove,
+  updateLanterns,
   pebbleField, rockField, shadowMaterial, shrubField,
 } from "./props";
 import { mulberry32 } from "./textures";
 
 export const HALF = 32;
+/** decorative flag poles standing on the boundary walls */
+const WALL_FLAGS: [number, number][] = [
+  [-32.5, -32.5], [32.5, -32.5], [-32.5, 32.5], [32.5, 32.5], [-32.5, 0], [32.5, 0],
+];
 
 export interface Box {
   x: number; z: number; w: number; d: number; h: number;
@@ -663,8 +668,26 @@ export function buildMap(scene: THREE.Scene, quality: Quality = "high"): MapEnv 
   const dust = dustMotes(low ? 120 : 340, 30, 8);
   scene.add(dust.points);
 
+  /* ---------------- animated dressing: flags, lanterns ---------------- */
+  const flags: { update: (t: number) => void }[] = [];
+  const flagGroup = new THREE.Group();
+  for (const [fx, fz] of WALL_FLAGS) {
+    const f = makeFlag(rnd() > 0.55 ? 0x8d3232 : 0x2f4a6d, 1.7, 1.05);
+    f.group.position.set(fx, 7, fz);
+    f.group.rotation.y = Math.atan2(-fx, -fz) + 0.7;
+    flagGroup.add(f.group);
+    flags.push(f);
+  }
+  scene.add(flagGroup);
+
+  let t = 0;
   return {
-    update: (dt: number) => dust.update(dt),
+    update: (dt: number) => {
+      t += dt;
+      dust.update(dt);
+      updateLanterns(t);
+      for (const f of flags) f.update(t);
+    },
   };
 }
 

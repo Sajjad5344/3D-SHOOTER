@@ -5,6 +5,7 @@
  * plausible response to the sun.
  */
 import * as THREE from "three";
+import { windMaterial } from "./anim";
 import {
   brassTex, brickTex, burlapTex, cloneTex, concreteTex, crateTex, frondTex, grassTex,
   gunWoodTex, gunmetalTex, paintedMetalTex, palmBarkTex, plasterTex, polymerTex, rockTex,
@@ -92,8 +93,14 @@ export const rockPale = () =>
 export const burlap = () =>
   once("burlap", () => standard(burlapTex(), { roughness: 1, metalness: 0 }));
 
+// palms bend from the base: same curve for bark and fronds so the crown
+// never detaches from the trunk
+const PALM_WIND = "clamp((position.y - 1.0) * 0.12, 0.0, 1.0)";
+
 export const palmBark = () =>
-  once("palmBark", () => standard(palmBarkTex(), { roughness: 1, metalness: 0 }));
+  once("palmBark", () =>
+    windMaterial(standard(palmBarkTex(), { roughness: 1, metalness: 0 }), { expr: PALM_WIND, amp: 0.3, speed: 0.72 }),
+  );
 
 /* ------------------------- weapon materials ------------------------- */
 
@@ -137,40 +144,49 @@ export const cloth = (color: number) =>
 export const frond = () =>
   once("frond", () => {
     const t = frondTex();
-    return new THREE.MeshStandardMaterial({
-      map: t,
-      alphaTest: 0.45,
-      side: THREE.DoubleSide,
-      roughness: 0.85,
-      metalness: 0,
-      color: 0xbfd08a,
-    });
+    return windMaterial(
+      new THREE.MeshStandardMaterial({
+        map: t,
+        alphaTest: 0.45,
+        side: THREE.DoubleSide,
+        roughness: 0.85,
+        metalness: 0,
+        color: 0xbfd08a,
+      }),
+      { expr: PALM_WIND, amp: 0.3, speed: 0.72 },
+    );
   });
 
 export const grass = () =>
   once("grass", () => {
     const t = grassTex();
-    return new THREE.MeshStandardMaterial({
-      map: t,
-      alphaTest: 0.4,
-      side: THREE.DoubleSide,
-      roughness: 0.9,
-      metalness: 0,
-      color: 0xcbbd8e,
-    });
+    return windMaterial(
+      new THREE.MeshStandardMaterial({
+        map: t,
+        alphaTest: 0.4,
+        side: THREE.DoubleSide,
+        roughness: 0.9,
+        metalness: 0,
+        color: 0xcbbd8e,
+      }),
+      { expr: "clamp(position.y * 1.7, 0.0, 1.0)", amp: 0.1, speed: 1.45 },
+    );
   });
 
 export const shrub = () =>
   once("shrub", () => {
     const t = shrubTex();
-    return new THREE.MeshStandardMaterial({
-      map: t,
-      alphaTest: 0.4,
-      side: THREE.DoubleSide,
-      roughness: 0.9,
-      metalness: 0,
-      color: 0xa8b47c,
-    });
+    return windMaterial(
+      new THREE.MeshStandardMaterial({
+        map: t,
+        alphaTest: 0.4,
+        side: THREE.DoubleSide,
+        roughness: 0.9,
+        metalness: 0,
+        color: 0xa8b47c,
+      }),
+      { expr: "clamp(position.y * 1.15, 0.0, 1.0)", amp: 0.075, speed: 1.05 },
+    );
   });
 
 /* ------------------------- decals ------------------------- */

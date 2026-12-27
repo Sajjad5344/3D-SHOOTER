@@ -10,7 +10,7 @@ import {
   buildMap, buildShopZones, rayMap, rayBox, moveBody, floorHeight, findPath, nearestSurfaceNormal,
   BOXES, SPAWNS, SHOP_ZONES, ENEMY_SPAWNS, HALF,
 } from "./map";
-import { makeSoldier, makeWeapon, type SoldierParts } from "./models";
+import { makeSoldier, makeWeapon, HIP_Y, LEG_Y, type SoldierParts } from "./models";
 import { makeGrenade } from "./props";
 import { setupSky, SUN_DIR, type SkyEnv } from "./sky";
 import { bulletHoleTex, burlapTex, cloneTex, flashTex, scorchTex, setTextureAnisotropy, softCircleTex } from "./textures";
@@ -18,6 +18,10 @@ import { decalMaterial } from "./materials";
 import { sound } from "./audio";
 import type { Action, Settings } from "./settings";
 import type { Msg, Net } from "./net";
+import {
+  clamp01, damp, dampAngle, shortAngle, smoothstep, lerp as mixv, Spring,
+  soldierPose, viewPose, updateWind,
+} from "./anim";
 
 export type Mode = "survival" | "dm";
 export interface DmOptions { killTarget: number; roundsToWin: number }
@@ -36,13 +40,27 @@ interface AI {
   path: [number, number][]; repath: number; fire: number; react: number; strafe: number; strafeT: number; melee: boolean;
 }
 
+/** per-actor animation state, driven entirely from the simulation */
+interface AnimState {
+  gait: number; speed: number; run: number; crouch: number; air: number;
+  flinch: number; recoil: number; dead: number; turn: number; prevYaw: number;
+  lookYaw: number; lookPitch: number; t: number;
+}
+
 interface Actor {
   id: string; name: string; team: number; bot: boolean; owned: boolean;
   pos: THREE.Vector3; target: THREE.Vector3; yaw: number;
   hp: number; maxHp: number; alive: boolean; weapon: string; scale: number;
   parts: SoldierParts | null; kills: number; deaths: number;
   walk: number; respawn: number; deadTime: number; ai?: AI;
+  anim: AnimState; lookAt: THREE.Vector3 | null;
 }
+
+const newAnim = (): AnimState => ({
+  gait: Math.random() * 6.28, speed: 0, run: 0, crouch: 0, air: 0,
+  flinch: 0, recoil: 0, dead: 0, turn: 0, prevYaw: 0, lookYaw: 0, lookPitch: 0,
+  t: Math.random() * 20,
+});
 
 interface Grenade { mesh: THREE.Object3D; vel: THREE.Vector3; time: number; mine: boolean }
 
@@ -96,6 +114,10 @@ export class Game {
   private flash: THREE.Sprite;
   private vmGlove: THREE.MeshStandardMaterial;
   private vmSleeve: THREE.MeshStandardMaterial;
+  private vmMagMat: THREE.MeshStandardMaterial;
+  private vmMag: THREE.Mesh | null = null;
+  private vmSupport: THREE.Group | null = null;
+  private vmSupportBase = new THREE.Vector3(-0.03, -0.072, -0.2);
   private sun = new THREE.DirectionalLight(0xfff1d6, 2.2);
   private raf = 0;
   private last = performance.now();
@@ -138,6 +160,25 @@ export class Game {
   private swing = 0;
   private bob = 0;
   private stepAcc = 0;
+  // ---- animation state (camera, view model, environment) ----
+  private dt = 1 / 60;
+  private bobAmt = 0;
+  private camRoll = 0;
+  private crouchAmt = 0;
+  private airAmt = 0;
+  private landSpring = new Spring(150, 17);
+  private recoilSpring = new Spring(115, 15);
+  private adsAmt = 0;
+  private reloadAmt = 0;
+  private drawAmt = 0;
+  private swapT = 0;
+  private swapId = "";
+  private swayX = 0;
+  private swayY = 0;
+  private mouseDX = 0;
+  private mouseDY = 0;
+  private shells: { mesh: THREE.Mesh; vel: THREE.Vector3; spin: THREE.Vector3; life: number }[] = [];
+  private shellIdx = 0;
 
   // match
   private phase: "rest" | "live" | "end" | "over" = "rest";
@@ -231,6 +272,17 @@ export class Game {
       this.scorches.push(m);
     }
 
+    // ejected brass casings (small pool, driven by a light ballistic sim)
+    const caseGeo = new THREE.BoxGeometry(0.016, 0.016, 0.044);
+    const caseMat = new THREE.MeshStandardMaterial({ color: 0xc9a227, roughness: 0.34, metalness: 0.95 });
+    for (let i = 0; i < 12; i++) {
+      const m = new THREE.Mesh(caseGeo, caseMat);
+      m.visible = false;
+      m.castShadow = false;
+      this.scene.add(m);
+      this.shells.push({ mesh: m, vel: new THREE.Vector3(), spin: new THREE.Vector3(), life: 0 });
+    }
+
     // ---- view model lighting (studio style so the gun reads clearly) ----
     this.vmScene.environment = this.skyEnv?.envMap ?? null;
     this.vmScene.environmentIntensity = 0.8;
@@ -258,6 +310,7 @@ export class Game {
     this.vmGlove = new THREE.MeshStandardMaterial({
       color: 0x2a2823, roughness: 0.7, metalness: 0.06, envMapIntensity: 0.9,
     });
+    this.vmMagMat = new THREE.MeshStandardMaterial({ color: 0x26282a, roughness: 0.52, metalness: 0.45 });
     this.vmSleeve = new THREE.MeshStandardMaterial({
       map: cloneTex(burlapTex().map, 2.5, 2.5),
       normalMap: cloneTex(burlapTex().normalMap, 2.5, 2.5),
@@ -330,6 +383,7 @@ export class Game {
       pos: new THREE.Vector3(), target: new THREE.Vector3(), yaw: 0,
       hp: 100, maxHp: 100, alive: true, weapon: "glock", scale: 1,
       parts: null, kills: r.kills ?? 0, deaths: r.deaths ?? 0, walk: 0, respawn: 0, deadTime: 0,
+      anim: newAnim(), lookAt: null,
     };
     if (!isMe) {
       a.parts = makeSoldier(TEAM_COLORS[r.team] ?? 0x888888, r.name);
@@ -368,6 +422,12 @@ export class Game {
     a.alive = true;
     a.hp = a.maxHp;
     a.respawn = 0;
+    a.deadTime = 0;
+    a.anim.dead = 0;
+    a.anim.gait = 0;
+    a.anim.speed = 0;
+    a.anim.flinch = 0;
+    a.anim.recoil = 0;
     if (a === this.me) {
       this.yaw = a.team === 0 ? 0 : Math.PI;
       this.pitch = 0;
@@ -452,6 +512,8 @@ export class Game {
       if (!this.fallback && document.pointerLockElement !== this.renderer.domElement) return;
       const zoom = this.zoomed ? this.camera.fov / this.settings.fov : 1;
       const k = 0.0022 * this.settings.sensitivity * zoom;
+      this.mouseDX += clamp(e.movementX, -300, 300);
+      this.mouseDY += clamp(e.movementY, -300, 300);
       this.yaw -= clamp(e.movementX, -300, 300) * k;
       this.pitch = clamp(this.pitch - clamp(e.movementY, -300, 300) * k * (this.settings.invertY ? -1 : 1), -1.5, 1.5);
     });
@@ -565,7 +627,9 @@ export class Game {
     this.reloading = 0;
     this.zoomed = false;
     this.cooldown = 0.3;
-    this.setViewModel();
+    // the view model holsters, swaps at the bottom of the arc and comes back up
+    this.swapId = "";
+    this.swapT = 0;
   }
 
   canShop() {
@@ -663,10 +727,24 @@ export class Game {
     // trigger hand on the grip
     addArm(0.028, -0.075, 0.055, 0.22, 0.32);
     // support hand under the handguard / on the cylinder
+    let support: THREE.Group | null = null;
     if (cat !== "knife") {
-      addArm(-0.03, -0.072, cat === "pistol" ? 0.0 : -0.2, -0.5, 0.3);
+      const z = cat === "pistol" ? 0.0 : -0.2;
+      support = arms.children[arms.children.length - 1] as THREE.Group;
+      addArm(-0.03, -0.072, z, -0.5, 0.3);
+      support = arms.children[arms.children.length - 1] as THREE.Group;
+      this.vmSupportBase.set(-0.03, -0.072, z);
     }
+    this.vmSupport = support;
     g.add(arms);
+
+    // detachable magazine prop: only visible while reloading
+    if (cat !== "knife") {
+      const mag = new THREE.Mesh(new THREE.BoxGeometry(0.048, 0.15, 0.08), this.vmMagMat);
+      mag.visible = false;
+      g.add(mag);
+      this.vmMag = mag;
+    } else this.vmMag = null;
 
     this.vmHolder.add(g);
     this.vmId = id;
@@ -691,11 +769,16 @@ export class Game {
   };
 
   private update(dt: number) {
+    this.dt = dt;
     this.time += dt;
     this.hitT = Math.max(0, this.hitT - dt);
     this.damageT = Math.max(0, this.damageT - dt);
+    updateWind(dt);
     this.envUpdate?.(dt);
     this.muzzleLight.intensity *= Math.exp(-dt * 26);
+    this.landSpring.step(dt);
+    this.recoilSpring.step(dt);
+    this.updateShells(dt);
     this.updatePlayer(dt);
     this.updateWeapon(dt);
     for (const a of this.actors.values()) if (a !== this.me) this.updateActor(a, dt);
@@ -718,7 +801,8 @@ export class Game {
     }
     const input = this.overlay === "none";
     const crouch = input && this.is("crouch");
-    this.eye = THREE.MathUtils.lerp(this.eye, crouch ? CROUCH_EYE : EYE, Math.min(1, dt * 12));
+    this.crouchAmt = damp(this.crouchAmt, crouch ? 1 : 0, 11, dt);
+    this.eye = damp(this.eye, crouch ? CROUCH_EYE : EYE, 12, dt);
     let fx = 0, fz = 0;
     if (input) {
       if (this.is("forward")) fz -= 1;
@@ -744,15 +828,25 @@ export class Game {
     this.velY -= 18 * dt;
     me.pos.y += this.velY * dt;
     const floor = floorHeight(me.pos, 0.38);
+    const wasGrounded = this.grounded;
     if (me.pos.y <= floor && this.velY <= 0) {
+      const impact = Math.min(1, -this.velY / 9);
       me.pos.y = floor;
       this.velY = 0;
       this.grounded = true;
+      if (!wasGrounded && impact > 0.12) {
+        // landing dip on the camera and the weapon
+        this.landSpring.set(impact);
+        if (impact > 0.35) sound.step();
+      }
     } else this.grounded = me.pos.y - floor < 0.05;
+    this.airAmt = damp(this.airAmt, this.grounded ? 0 : 1, 9, dt);
 
     const moving = this.vel.length();
+    this.bobAmt = damp(this.bobAmt, this.grounded ? clamp01(moving / 5.4) : 0, 9, dt);
     if (this.grounded && moving > 1) {
-      this.bob += dt * moving * 1.7;
+      // the gait phase tracks distance travelled, so feet never skate
+      this.bob += dt * moving * 1.55 * (0.96 - Math.min(0.2, moving * 0.02));
       this.stepAcc += dt * moving;
       if (this.stepAcc > 2.4) {
         this.stepAcc = 0;
@@ -768,11 +862,47 @@ export class Game {
     this.swing = Math.max(0, this.swing - dt * 3.5);
     this.kick *= Math.exp(-dt * 9);
     this.flash.visible = false;
-    if (this.vmId !== this.weaponId) this.setViewModel();
-    if (!this.me.alive) return;
+
+    // ---- look sway: the weapon lags behind the camera, smoothed over time
+    const sens = 0.0022 * this.settings.sensitivity * (this.zoomed ? this.camera.fov / this.settings.fov : 1);
+    const yawRate = (this.mouseDX * sens) / Math.max(dt, 0.004);
+    const pitchRate = (this.mouseDY * sens) / Math.max(dt, 0.004);
+    this.mouseDX = 0;
+    this.mouseDY = 0;
+    this.swayX = damp(this.swayX, clamp(yawRate * 0.55, -1.2, 1.2), 14, dt);
+    this.swayY = damp(this.swayY, clamp(pitchRate * 0.55, -1.2, 1.2), 14, dt);
+
+    // ---- aiming and crouch/aerial blends
+    this.adsAmt = damp(this.adsAmt, this.zoomed && this.me.alive ? 1 : 0, 13, dt);
+
+    // ---- weapon draw / holster when the slot changes
+    if (this.vmId !== this.weaponId) {
+      if (this.swapId !== this.weaponId) {
+        this.swapId = this.weaponId;
+        this.swapT = 0;
+      }
+      this.swapT += dt;
+      if (this.swapT >= 0.15 && this.vmId !== this.weaponId) this.setViewModel();
+      this.drawAmt =
+        this.swapT < 0.15
+          ? smoothstep(this.swapT / 0.15)
+          : 1 - smoothstep(clamp01((this.swapT - 0.15) / 0.2));
+    } else {
+      this.swapId = "";
+      this.swapT = 0;
+      this.drawAmt = damp(this.drawAmt, 0, 16, dt);
+    }
+
+    if (!this.me.alive) {
+      this.reloadAmt = damp(this.reloadAmt, 0, 8, dt);
+      return;
+    }
     const id = this.weaponId;
     const w = stats(id, this.level(id));
     const am = this.ammo[id];
+    // reload pose progress, eased out when the animation ends
+    if (this.reloading > 0 && w.reload > 0) this.reloadAmt = clamp01(1 - this.reloading / w.reload);
+    else this.reloadAmt = damp(this.reloadAmt, 0, 12, dt);
     if (this.reloading > 0) {
       this.reloading -= dt;
       if (this.reloading <= 0 && am) {
@@ -897,7 +1027,13 @@ export class Game {
     this.netShot(id, start, end);
     this.flash.visible = true;
     this.flash.material.rotation = rand(0, 6);
-    this.flash.scale.setScalar(0.3 + Math.random() * 0.22);
+    const flashSize = 0.26 + Math.random() * 0.16 + w.recoil * 3;
+    this.flash.scale.setScalar(flashSize);
+    this.flash.material.opacity = 0.75 + Math.random() * 0.25;
+    // mechanical kick on the view model — scaled by the weapon's punch
+    const punch = clamp(w.recoil * 42, 0.45, 2.4);
+    this.recoilSpring.impulse(5.4 * punch);
+    this.ejectShell(punch);
     this.muzzleLight.position.copy(this.eyePos()).addScaledVector(dir, 0.9);
     this.muzzleLight.position.y -= 0.12;
     this.muzzleLight.intensity = 30;
@@ -936,6 +1072,11 @@ export class Game {
       }
       this.damageT = 0.5;
       sound.hurt();
+    }
+    if (a !== this.me && a.parts) {
+      // flinch + a shove on the rifle so hits read instantly
+      a.anim.flinch = Math.min(1.5, a.anim.flinch + 0.5 + (head ? 0.45 : 0) + clamp(dmg / 90, 0, 0.5));
+      a.anim.recoil = Math.min(1, a.anim.recoil + 0.25);
     }
     a.hp -= dmg;
     if (a.hp <= 0) {
@@ -985,8 +1126,48 @@ export class Game {
   }
 
   // =============== actors & AI ===============
+  /** toss a spent brass case out of the ejection port */
+  private ejectShell(punch: number) {
+    if (!this.shells.length) return;
+    const sh = this.shells[this.shellIdx++ % this.shells.length];
+    const eye = this.eyePos();
+    const cy = Math.cos(this.yaw), sy = Math.sin(this.yaw);
+    const rx = cy, rz = -sy, fx = -sy, fz = -cy;
+    sh.mesh.position.set(eye.x + rx * 0.15 + fx * 0.3, eye.y - 0.11, eye.z + rz * 0.15 + fz * 0.3);
+    sh.vel.set(rx * rand(1.1, 2.1) + fx * rand(-0.25, 0.25), 0, rz * rand(1.1, 2.1) + fz * rand(-0.25, 0.25));
+    sh.vel.y = rand(1.1, 2.0) * Math.min(1.4, 0.75 + punch * 0.18);
+    sh.spin.set(rand(-13, 13), rand(-13, 13), rand(-13, 13));
+    sh.mesh.rotation.set(rand(0, 3), rand(0, 3), rand(0, 3));
+    sh.life = 1.6;
+    sh.mesh.visible = true;
+  }
+
+  private updateShells(dt: number) {
+    for (const sh of this.shells) {
+      if (sh.life <= 0) continue;
+      sh.life -= dt;
+      if (sh.life <= 0) {
+        sh.mesh.visible = false;
+        continue;
+      }
+      sh.vel.y -= 16 * dt;
+      sh.mesh.position.addScaledVector(sh.vel, dt);
+      sh.mesh.rotation.x += sh.spin.x * dt;
+      sh.mesh.rotation.y += sh.spin.y * dt;
+      sh.mesh.rotation.z += sh.spin.z * dt;
+      if (sh.mesh.position.y < 0.02) {
+        sh.mesh.position.y = 0.02;
+        sh.vel.y = Math.abs(sh.vel.y) * 0.32;
+        sh.vel.x *= 0.55;
+        sh.vel.z *= 0.55;
+        sh.spin.multiplyScalar(0.55);
+      }
+    }
+  }
+
   private updateActor(a: Actor, dt: number) {
     const p = a.parts!;
+    const an = a.anim;
     const prevX = a.pos.x, prevZ = a.pos.z;
     if (a.alive) {
       if (a.owned && a.ai) this.updateAI(a, dt);
@@ -1001,14 +1182,59 @@ export class Game {
         if (a.respawn <= 0) this.respawnLocal(a);
       }
     }
-    const moved = Math.hypot(a.pos.x - prevX, a.pos.z - prevZ) / Math.max(dt, 0.001);
-    a.walk = moved > 0.5 ? a.walk + dt * moved * 2.2 : 0;
+
+    /* ---- drive the animation state from what actually happened ---- */
+    const planar = Math.hypot(a.pos.x - prevX, a.pos.z - prevZ) / Math.max(dt, 0.001);
+    an.t += dt;
+    an.speed = damp(an.speed, Math.min(planar, 9), 12, dt);
+    an.run = damp(an.run, clamp01((an.speed - 2.6) / 2.8), 6, dt);
+    // gait phase advances with distance, so the feet never skate on the floor
+    an.gait += planar * dt * mixv(4.1, 2.45, an.run);
+    const dyaw = shortAngle(an.prevYaw, a.yaw);
+    an.prevYaw = a.yaw;
+    an.turn = damp(an.turn, clamp((dyaw / Math.max(dt, 0.001)) * 0.22, -1, 1), 9, dt);
+    an.crouch = damp(an.crouch, a.alive && a.ai && !a.ai.melee ? 0.12 : 0, 6, dt);
+    const above = a.pos.y - floorHeight(a.pos, 0.3);
+    an.air = damp(an.air, a.alive ? clamp01((above - 0.06) / 0.3) : 0, 9, dt);
+    an.dead = a.alive ? damp(an.dead, 0, 9, dt) : Math.min(1, an.dead + dt * 2.3);
+    an.flinch = Math.max(0, an.flinch - dt * 2.2);
+    an.recoil = Math.max(0, an.recoil - dt * 6.5);
+    if (a.lookAt && a.alive) {
+      const dx = a.lookAt.x - a.pos.x;
+      const dz = a.lookAt.z - a.pos.z;
+      const dy = a.lookAt.y - (a.pos.y + 1.55 * a.scale);
+      const want = Math.atan2(-dx, -dz);
+      an.lookYaw = dampAngle(an.lookYaw, clamp(shortAngle(a.yaw, want), -0.8, 0.8), 7, dt);
+      an.lookPitch = damp(an.lookPitch, clamp(Math.atan2(dy, Math.hypot(dx, dz)), -0.45, 0.45), 7, dt);
+    } else {
+      an.lookYaw = damp(an.lookYaw, 0, 4, dt);
+      an.lookPitch = damp(an.lookPitch, 0, 4, dt);
+    }
+
+    /* ---- apply the pose ---- */
+    const fall = smoothstep(an.dead);
     p.group.position.copy(a.pos);
-    p.group.rotation.set(a.alive ? 0 : Math.min(Math.PI / 2, a.deadTime * 6), a.yaw, 0, "YXZ");
-    if (!a.alive) p.group.position.y += 0.15;
+    p.group.position.y += fall * 0.06;
+    p.group.rotation.set(fall * (Math.PI / 2 - 0.06), a.yaw, 0, "YXZ");
     p.group.visible = a.alive || a.deadTime < 2.5;
-    p.legL.rotation.x = Math.sin(a.walk) * 0.6;
-    p.legR.rotation.x = -Math.sin(a.walk) * 0.6;
+
+    const pose = soldierPose({
+      speed: an.speed, gait: an.gait, run: an.run, crouch: an.crouch, air: an.air,
+      t: an.t, flinch: an.flinch, recoil: an.recoil, dead: an.dead,
+      lookYaw: an.lookYaw, lookPitch: an.lookPitch, turn: an.turn,
+    });
+    p.hip.position.y = HIP_Y + pose.hipY;
+    p.legL.position.y = LEG_Y + pose.legY;
+    p.legR.position.y = LEG_Y + pose.legY;
+    p.hip.rotation.set(pose.hipPitch, pose.hipYaw, pose.hipRoll);
+    p.spine.rotation.set(pose.spinePitch, pose.spineYaw, pose.spineRoll);
+    p.head.rotation.set(pose.headPitch, pose.headYaw, pose.headRoll);
+    p.legL.rotation.set(pose.thighL, 0, -pose.spreadL);
+    p.legR.rotation.set(pose.thighR, 0, pose.spreadR);
+    p.kneeL.rotation.x = pose.kneeL;
+    p.kneeR.rotation.x = pose.kneeR;
+    p.gunHolder.position.z = -0.45 + pose.gunZ;
+    p.gunHolder.rotation.set(pose.gunPitch, pose.gunYaw, pose.gunRoll);
     p.setWeapon(a.weapon);
   }
 
@@ -1021,7 +1247,10 @@ export class Game {
       const d = Math.hypot(o.pos.x - a.pos.x, o.pos.z - a.pos.z);
       if (d < dist) { dist = d; target = o; }
     }
-    if (!target || this.phase === "end" || this.phase === "over") return;
+    if (!target || this.phase === "end" || this.phase === "over") {
+      a.lookAt = null;
+      return;
+    }
     const eye = new THREE.Vector3(a.pos.x, a.pos.y + 1.55 * a.scale, a.pos.z);
     const to = new THREE.Vector3(target.pos.x, target.pos.y + (target === this.me ? this.eye - 0.2 : 1.35), target.pos.z).sub(eye);
     const d3 = to.length();
@@ -1034,6 +1263,10 @@ export class Game {
       a.yaw += diff * Math.min(1, dt * 9);
     };
     const dx = target.pos.x - a.pos.x, dz = target.pos.z - a.pos.z;
+
+    // keep a live aim point so the head tracks what the bot is shooting at
+    if (!a.lookAt) a.lookAt = new THREE.Vector3();
+    a.lookAt.set(target.pos.x, target.pos.y + (target === this.me ? this.eye - 0.25 : 1.3), target.pos.z);
 
     if (los && (!ai.melee || dist < 6)) {
       ai.react += dt;
@@ -1056,10 +1289,12 @@ export class Game {
         if (ai.melee) {
           if (dist < 1.9 && Math.abs(target.pos.y - a.pos.y) < 1.6) {
             ai.fire = ai.fireRate;
+            a.anim.recoil = 1;
             this.damageActor(target, ai.damage, a.id, "knife", false);
           }
         } else {
           const sniper = WEAPONS[a.weapon].cat === "sniper";
+          a.anim.recoil = 1;
           ai.fire = ai.fireRate * rand(0.8, 1.5) + (Math.random() < 0.12 ? 0.7 : 0);
           const moving = target === this.me ? clamp(this.vel.length() / 6, 0, 1) : 0.4;
           const chance = ai.accuracy * clamp(1.15 - dist / (sniper ? 150 : 55), 0.2, 1) * (1 - moving * 0.35);
@@ -1130,6 +1365,7 @@ export class Game {
     this.actors.set(id, {
       id, name: T.name, team: 1, bot: true, owned: true, pos, target: pos.clone(), yaw: 0, hp, maxHp: hp, alive: true,
       weapon: T.weapon, scale: T.scale, parts, kills: 0, deaths: 0, walk: 0, respawn: 0, deadTime: 0,
+      anim: newAnim(), lookAt: null,
       ai: this.newAI(
         T.speed * Math.min(1.35, 1 + 0.025 * (w - 1)), T.dmg * (1 + 0.09 * (w - 1)),
         Math.min(0.75, T.acc + 0.02 * (w - 1)), T.rate, T.range, type === "runner",
@@ -1542,29 +1778,80 @@ export class Game {
   private render() {
     const w = WEAPONS[this.weaponId];
     const fov = this.zoomed && w.zoomFov ? w.zoomFov : this.settings.fov;
-    if (Math.abs(this.camera.fov - fov) > 0.1) {
-      this.camera.fov += (fov - this.camera.fov) * 0.35;
+    if (Math.abs(this.camera.fov - fov) > 0.01) {
+      this.camera.fov = damp(this.camera.fov, fov, 13, this.dt);
       this.camera.updateProjectionMatrix();
     }
-    this.camera.position.copy(this.eyePos());
-    this.camera.rotation.set(this.pitch + this.kick, this.yaw, this.me.alive ? 0 : 0.5, "YXZ");
 
+    /* ---- camera: bob, weight, landing and strafe roll ---- */
+    const eye = this.eyePos();
+    const bob = this.bobAmt;
+    const bobY = (0.5 - 0.5 * Math.cos(this.bob * 2)) * 0.026 * bob;
+    const bobX = Math.cos(this.bob) * 0.016 * bob;
+    const land = this.landSpring.value;
+    const cy = Math.cos(this.yaw), sy = Math.sin(this.yaw);
+    const lateral = this.vel.x * cy - this.vel.y * sy;
+    const targetRoll = Math.sin(this.bob) * 0.008 * bob - lateral * 0.0075;
+    this.camRoll = damp(this.camRoll, targetRoll, 9, this.dt);
+    this.camera.position.set(
+      eye.x + cy * bobX,
+      eye.y + bobY - land * 0.08,
+      eye.z - sy * bobX,
+    );
+    this.camera.rotation.set(
+      this.pitch + this.kick + land * 0.028,
+      this.yaw,
+      this.me.alive ? this.camRoll : 0.5,
+      "YXZ",
+    );
+
+    /* ---- first person weapon ---- */
     const scoped = this.zoomed && w.cat === "sniper";
     this.vm.visible = this.me.alive && !scoped;
-    const moving = Math.min(1, this.vel.length() / 5);
-    const reload = this.reloading > 0 ? Math.sin(Math.PI * clamp(1 - this.reloading / stats(this.weaponId, this.level(this.weaponId)).reload, 0, 1)) : 0;
-    const ads = this.zoomed ? 0.12 : 0;
-    const knife = w.cat === "knife";
-    this.vm.position.set(
-      0.17 - ads + Math.cos(this.bob) * 0.012 * moving,
-      -0.165 + Math.abs(Math.sin(this.bob)) * 0.014 * moving - reload * 0.18,
-      -0.48 + (knife ? -this.swing * 0.2 : this.swing * 0.07),
-    );
-    this.vm.rotation.set(
-      reload * 0.7 + (knife ? -this.swing * 0.9 : this.swing * 0.12),
-      knife ? this.swing * 0.9 : this.zoomed ? 0.02 : 0.09,
-      reload * 0.5 + (knife ? this.swing * 0.6 : 0),
-    );
+    const speed = this.vel.length();
+    const pose = viewPose({
+      t: this.time,
+      gait: this.bob,
+      move: this.bobAmt,
+      run: clamp01((speed - 3.4) / 2.4),
+      ads: this.adsAmt,
+      reload: this.reloadAmt,
+      draw: this.drawAmt,
+      recoil: this.recoilSpring.value,
+      swayX: this.swayX,
+      swayY: this.swayY,
+      land,
+      swing: this.swing,
+      knife: w.cat === "knife",
+      crouch: this.crouchAmt,
+      air: this.airAmt,
+      sniper: w.cat === "sniper",
+    });
+    this.vm.position.set(pose.px, pose.py, pose.pz);
+    this.vm.rotation.set(pose.rx, pose.ry, pose.rz);
+
+    // magazine swap + support hand follow-through during a reload
+    const rl = this.reloadAmt;
+    if (this.vmMag) {
+      if (rl > 0.02 && rl < 0.94) {
+        const out = clamp01((rl - 0.04) / 0.3);   // old magazine drops clear
+        const back = clamp01((rl - 0.48) / 0.34); // fresh one rises into the well
+        const drop = rl < 0.48 ? out : 1 - back;
+        this.vmMag.visible = true;
+        this.vmMag.position.set(0.004, -0.11 - drop * 0.24, -0.15);
+        this.vmMag.rotation.set(0.18 - drop * 0.55, 0, drop * 0.25);
+      } else this.vmMag.visible = false;
+    }
+    if (this.vmSupport) {
+      const dip = rl > 0.04 && rl < 0.94 ? (rl < 0.48 ? clamp01((rl - 0.04) / 0.3) : 1 - clamp01((rl - 0.48) / 0.34)) : 0;
+      this.vmSupport.position.set(
+        this.vmSupportBase.x - dip * 0.012,
+        this.vmSupportBase.y - dip * 0.12,
+        this.vmSupportBase.z + dip * 0.03,
+      );
+      this.vmSupport.rotation.set(0.3 + dip * 0.45, -0.5 + dip * 0.2, dip * 0.2);
+    }
+
     this.renderer.clear();
     this.renderer.render(this.scene, this.camera);
     this.renderer.clearDepth();

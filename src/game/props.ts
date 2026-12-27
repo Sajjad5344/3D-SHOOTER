@@ -8,6 +8,7 @@
  * cost only a few draw calls.
  */
 import * as THREE from "three";
+import { wind } from "./anim";
 import { mergeGeometries } from "three/addons/utils/BufferGeometryUtils.js";
 import { Merger, boxGeo, planeGeo } from "./geo";
 import {
@@ -596,6 +597,16 @@ export function makePipe(len: number, r = 0.05) {
 }
 
 /** warm wall lantern (emissive core only, no dynamic light) */
+/** lantern glass materials, pulsed together by updateLanterns() */
+const lanternGlows: { mat: THREE.MeshBasicMaterial; phase: number }[] = [];
+
+export function updateLanterns(t: number) {
+  for (const l of lanternGlows) {
+    const f = 0.86 + 0.09 * Math.sin(t * 2.6 + l.phase) + 0.05 * Math.sin(t * 7.1 + l.phase * 2.3);
+    l.mat.color.setRGB(Math.min(1, 1.0 * f), Math.min(1, 0.82 * f), Math.min(1, 0.56 * f));
+  }
+}
+
 export function makeLantern() {
   const g = new THREE.Group();
   g.add(
@@ -606,9 +617,61 @@ export function makeLantern() {
       m.addBox(0.3, 0.03, 0.06, gunmetal(), { y: 0.28, z: -0.14 });
     }),
   );
-  const glow = new THREE.Mesh(new THREE.BoxGeometry(0.1, 0.16, 0.1), new THREE.MeshBasicMaterial({ color: 0xffcf87 }));
+  const glowMat = new THREE.MeshBasicMaterial({ color: 0xffcf87 });
+  lanternGlows.push({ mat: glowMat, phase: Math.random() * 6.28 });
+  const glow = new THREE.Mesh(new THREE.BoxGeometry(0.1, 0.16, 0.1), glowMat);
   g.add(glow);
   return g;
+}
+
+/**
+ * Cloth banner on a pole. The cloth is a small CPU-animated grid: the pole
+ * edge is pinned and the free edge whips with the wind gust, which reads as
+ * real fabric without a single draw call of extra cost.
+ */
+export function makeFlag(color = 0x9b2c2c, w = 1.7, h = 1.05) {
+  const g = new THREE.Group();
+  g.add(
+    merged((m) => {
+      m.addCyl(0.035, 0.05, 4.2, 8, gunmetal(), { y: 2.1 });
+      m.addCyl(0.085, 0.105, 0.18, 8, gunmetal(), { y: 4.25 });
+      m.addBox(0.06, 0.06, 0.06, gunmetal(), { y: 4.37 });
+    }),
+  );
+  const geo = new THREE.PlaneGeometry(w, h, 12, 6);
+  geo.translate(w / 2, 0, 0); // pole edge sits on the pole
+  const attr = geo.attributes.position as THREE.BufferAttribute;
+  const base = Float32Array.from(attr.array as Float32Array);
+  const mat = cloth(color).clone();
+  mat.side = THREE.DoubleSide;
+  mat.roughness = 0.93;
+  mat.metalness = 0;
+  const banner = new THREE.Mesh(geo, mat);
+  banner.position.set(0.02, 3.7 - h / 2, 0);
+  banner.castShadow = true;
+  banner.receiveShadow = true;
+  g.add(banner);
+  let frame = 0;
+  const update = (t: number) => {
+    const arr = attr.array as Float32Array;
+    const gust = wind.gust;
+    for (let i = 0; i < attr.count; i++) {
+      const i3 = i * 3;
+      const x = base[i3];
+      const y = base[i3 + 1];
+      const k = x / w; // 0 at the pole → 1 at the free edge
+      const wave =
+        Math.sin(x * 2.9 - t * 6.1) * 0.55 +
+        Math.sin(x * 5.1 - t * 8.6 + y * 1.9) * 0.3 +
+        Math.sin(x * 1.3 - t * 2.2) * 0.15;
+      arr[i3] = x * (1 - 0.05 * gust * Math.abs(wave) * k);
+      arr[i3 + 1] = y + wave * 0.075 * k * gust;
+      arr[i3 + 2] = wave * 0.24 * k * gust + Math.sin(t * 1.6) * 0.04 * k;
+    }
+    attr.needsUpdate = true;
+    if ((frame++ & 1) === 0) geo.computeVertexNormals();
+  };
+  return { group: g, update };
 }
 
 /** hanging canvas awning above a doorway */
@@ -713,9 +776,10 @@ export function dustMotes(count = 320, spread = 30, height = 7) {
     const arr = geo.attributes.position.array as Float32Array;
     for (let i = 0; i < count; i++) {
       const i3 = i * 3;
-      arr[i3] += Math.sin(t * 0.35 + phase[i]) * dt * 0.22 + dt * 0.1;
-      arr[i3 + 1] += Math.cos(t * 0.28 + phase[i] * 1.7) * dt * 0.16 + dt * 0.03;
-      arr[i3 + 2] += Math.cos(t * 0.31 + phase[i]) * dt * 0.22;
+      const gust = 0.55 + wind.gust * 0.75;
+      arr[i3] += (Math.sin(t * 0.35 + phase[i]) * 0.22 + wind.dir.x * 1.05 * gust) * dt;
+      arr[i3 + 1] += (Math.cos(t * 0.28 + phase[i] * 1.7) * 0.16 + 0.03) * dt;
+      arr[i3 + 2] += (Math.cos(t * 0.31 + phase[i]) * 0.22 + wind.dir.y * 1.05 * gust) * dt;
       if (arr[i3 + 1] > height) arr[i3 + 1] = 0;
       if (arr[i3] > spread) arr[i3] = -spread;
       if (arr[i3 + 2] > spread) arr[i3 + 2] = -spread;
