@@ -194,8 +194,8 @@ export class Game {
     this.sun.intensity = 3.1;
     this.sun.position.copy(SUN_DIR).multiplyScalar(80);
     const sc = this.sun.shadow.camera;
-    sc.left = sc.bottom = -46;
-    sc.right = sc.top = 46;
+    sc.left = sc.bottom = -56;
+    sc.right = sc.top = 56;
     sc.near = 10;
     sc.far = 210;
     this.sun.shadow.bias = -0.0004;
