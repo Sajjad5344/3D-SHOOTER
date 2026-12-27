@@ -680,7 +680,7 @@ export function makeSoldier(color: number, name?: string, scale = 1): SoldierPar
     thigh.position.set(sx * 0.11, LEG_Y, 0);
     g.add(thigh);
     thigh.add(
-      part("thigh", (m) => {
+      part("thigh" + (sx < 0 ? "L" : "R"), (m) => {
         m.addBox(0.17, 0.4, 0.19, pants, { y: -0.2 }, 3.4);
         m.addBox(0.175, 0.06, 0.02, pants, { y: -0.13, z: -0.095 }, 6);
       }),
@@ -689,7 +689,7 @@ export function makeSoldier(color: number, name?: string, scale = 1): SoldierPar
     knee.position.set(0, -0.38, 0);
     thigh.add(knee);
     knee.add(
-      part("shin", (m) => {
+      part("shin" + (sx < 0 ? "L" : "R"), (m) => {
         m.addBox(0.15, 0.1, 0.16, gear, { y: -0.03, z: -0.01 }, 4);
         m.addBox(0.09, 0.13, 0.05, gear, { x: sx * 0.09, y: -0.26, z: 0.01 }, 4);
         m.addBox(0.15, 0.34, 0.17, pants, { y: -0.19 }, 3.4);
