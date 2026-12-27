@@ -10,13 +10,13 @@ import {
   buildMap, buildShopZones, rayMap, rayBox, moveBody, floorHeight, findPath, nearestSurfaceNormal,
   BOXES, SPAWNS, SHOP_ZONES, ENEMY_SPAWNS, HALF,
 } from "./map";
-import { makeSoldier, makeWeapon, HIP_Y, LEG_Y, type SoldierParts } from "./models";
-import { Merger } from "./geo";
+import { makeSoldier, HIP_Y, LEG_Y, type SoldierParts } from "./models";
+import { adsPoseFromSight, buildViewModel } from "./viewmodel";
 import { makeGrenade } from "./props";
 import { setupSky, makeSkyDome, SUN_DIR, type SkyDome, type SkyEnv } from "./sky";
 import { Atmosphere } from "./atmosphere";
 import { AirDust, BillboardField, SmokePool, SparksPool } from "./particles";
-import { bulletHoleTex, burlapTex, cloneTex, compositeTex, flashTex, leatherTex, scorchTex, setTextureAnisotropy, softCircleTex } from "./textures";
+import { bulletHoleTex, flashTex, scorchTex, setTextureAnisotropy, softCircleTex } from "./textures";
 import { decalMaterial } from "./materials";
 import { sound } from "./audio";
 import type { Action, Settings } from "./settings";
@@ -128,10 +128,6 @@ export class Game {
   private vmHolder = new THREE.Group();
   private vmId = "";
   private flash: THREE.Sprite;
-  private vmSleeve: THREE.MeshStandardMaterial;
-  private vmMagMat: THREE.MeshStandardMaterial;
-  private vmGloveLeather!: THREE.MeshPhysicalMaterial;
-  private vmKnuckle!: THREE.MeshPhysicalMaterial;
   private vmMag: THREE.Mesh | null = null;
   private vmSupport: THREE.Group | null = null;
   private vmSupportBase = new THREE.Vector3(-0.03, -0.072, -0.2);
@@ -374,36 +370,6 @@ export class Game {
     this.flash.scale.setScalar(0.4);
     this.flash.visible = false;
     this.vm.add(this.flash);
-
-    // hands / gloves for the first person view
-    this.vmMagMat = new THREE.MeshStandardMaterial({ color: 0x26282a, roughness: 0.52, metalness: 0.45 });
-    // first-person gloves: pebbled leather with a hard composite knuckle plate
-    const lg = leatherTex();
-    this.vmGloveLeather = new THREE.MeshPhysicalMaterial({
-      map: cloneTex(lg.map, 3, 3),
-      normalMap: cloneTex(lg.normalMap, 3, 3),
-      roughnessMap: cloneTex(lg.rm, 3, 3),
-      metalnessMap: cloneTex(lg.rm, 3, 3),
-      color: 0x4a3a2c, roughness: 1, metalness: 0.12,
-      sheen: 0.18, sheenRoughness: 0.5, sheenColor: new THREE.Color(0xa98f6f),
-      envMapIntensity: 1.0,
-    });
-    const cg = compositeTex();
-    this.vmKnuckle = new THREE.MeshPhysicalMaterial({
-      map: cloneTex(cg.map, 4, 4),
-      normalMap: cloneTex(cg.normalMap, 4, 4),
-      roughnessMap: cloneTex(cg.rm, 4, 4),
-      metalnessMap: cloneTex(cg.rm, 4, 4),
-      color: 0x2f332c, roughness: 1, metalness: 0.2,
-      clearcoat: 0.4, clearcoatRoughness: 0.5,
-    });
-    this.vmSleeve = new THREE.MeshStandardMaterial({
-      map: cloneTex(burlapTex().map, 2.5, 2.5),
-      normalMap: cloneTex(burlapTex().normalMap, 2.5, 2.5),
-      color: TEAM_COLORS[cfg.roster.find((r) => r.id === cfg.myId)?.team ?? 0] ?? 0x3a4034,
-      roughness: 0.94,
-      metalness: 0,
-    });
 
     // ---- actors ----
     const mine = cfg.roster.find((r) => r.id === cfg.myId) ?? { id: cfg.myId, name: settings.playerName, team: 0 };
@@ -850,76 +816,20 @@ export class Game {
     const id = this.weaponId;
     const cat = WEAPONS[id].cat;
     this.vmHolder.clear();
-    const g = makeWeapon(id);
 
-    const arms = new THREE.Group();
-    // A gloved hand: leather palm, four fingers with two phalanges each curled
-    // around the grip, a thumb, a hard composite knuckle guard and a fabric
-    // cuff/forearm. Merged per material, so a fully modelled hand costs three
-    // draw calls instead of the four boxes it used to.
-    const addArm = (x: number, y: number, z: number, ry: number, rx: number, curl = 1) => {
-      const a = new THREE.Group();
-      const m = new Merger();
-      m.addChamfer(0.076, 0.092, 0.1, 0.017, this.vmGloveLeather, { z: 0.004 }, 7);
-      m.addChamfer(0.07, 0.052, 0.055, 0.014, this.vmGloveLeather, { y: 0.006, z: -0.055 }, 9);
-      for (let i = 0; i < 4; i++) {
-        const t = (i - 1.5) * 0.0192;
-        m.addChamfer(0.0175, 0.03, 0.05, 0.006, this.vmGloveLeather, { x: t, y: 0.012, z: -0.062, rx: 0.28 * curl }, 9);
-        m.addChamfer(0.0165, 0.026, 0.042, 0.005, this.vmGloveLeather, { x: t, y: 0.028, z: -0.082, rx: 0.95 * curl }, 10);
-        m.addChamfer(0.019, 0.012, 0.024, 0.004, this.vmKnuckle, { x: t, y: 0.046, z: -0.04, rx: 0.2 }, 11);
-      }
-      m.addChamfer(0.024, 0.028, 0.058, 0.009, this.vmGloveLeather, { x: -0.038, y: 0.022, z: -0.026, rz: 0.5, rx: -0.2 * curl }, 9);
-      m.addChamfer(0.088, 0.098, 0.046, 0.014, this.vmSleeve, { z: 0.072 }, 5);
-      m.addCyl(0.04, 0.052, 0.32, 10, this.vmSleeve, { z: 0.26, rx: Math.PI / 2 }, 4);
-      m.finish(a, false, false);
-      a.position.set(x, y, z);
-      a.rotation.set(rx, ry, 0);
-      arms.add(a);
-      return a;
-    };
-    // trigger hand on the grip, support hand forward on the handguard — both
-    // placed from the weapon's own muzzle length so every gun is held where a
-    // person would actually hold it
-    const muzzleZ = (g.userData.muzzle as number) ?? -0.4;
-    const trigZ = cat === "pistol" ? 0.0 : cat === "sniper" ? 0.05 : 0.055;
-    addArm(0.028, -0.072, trigZ, 0.22, 0.34, 1);
-    let support: THREE.Group | null = null;
-    if (cat !== "knife") {
-      const z = cat === "pistol" ? -0.05 : muzzleZ * (cat === "sniper" ? 0.5 : 0.42);
-      const sy = cat === "pistol" ? -0.06 : -0.05;
-      addArm(cat === "pistol" ? -0.016 : -0.028, sy, z, -0.5, 0.3, cat === "pistol" ? 1.2 : 1);
-      support = arms.children[arms.children.length - 1] as THREE.Group;
-      this.vmSupportBase.set(cat === "pistol" ? -0.016 : -0.028, sy, z);
-    }
-    this.vmSupport = support;
-    g.add(arms);
-
-    // detachable magazine prop: only visible while reloading
-    if (cat !== "knife") {
-      const mag = new THREE.Mesh(new THREE.BoxGeometry(0.048, 0.15, 0.08), this.vmMagMat);
-      mag.visible = false;
-      g.add(mag);
-      this.vmMag = mag;
-    } else this.vmMag = null;
-
-    this.vmHolder.add(g);
+    // weapon + both gloved hands, assembled in viewmodel.ts so the same code
+    // can be measured off-line (tools/fp-preview.mjs)
+    const vm = buildViewModel(id);
+    this.vmMag = vm.mag;
+    this.vmSupport = vm.support;
+    this.vmSupportBase.copy(vm.supportBase);
+    this.vmHolder.add(vm.group);
     this.vmId = id;
-    this.flash.position.set(0, 0.015, (g.userData.muzzle as number) - 0.05);
+    this.flash.position.set(0, 0.015, vm.muzzle - 0.05);
 
-    // ---- sight picture: centre this model's own rear sight on the camera axis
-    // the model carries a `sight` marker in its local space; placing the group
-    // at -sight puts that point exactly on the view ray, at a standoff that is
-    // tuned per weapon class so long guns and pistols both read correctly
-    const sight = (g.userData.sight as { x?: number; y: number; z: number } | undefined) ?? { y: 0.07, z: -0.02 };
-    const standoff = cat === "pistol" ? 0.30 : cat === "smg" ? 0.33 : cat === "sniper" ? 0.36 : 0.34;
-    this.adsPose = {
-      x: -(sight.x ?? 0),
-      y: -sight.y,
-      z: -standoff - sight.z,
-      rx: 0,
-      ry: 0,
-      rz: 0,
-    };
+    // ---- sight picture: centre this model's own rear sight on the camera axis,
+    //      at the standoff that keeps the stock clear of the near plane
+    this.adsPose = adsPoseFromSight(cat, vm.sight, vm.standoff);
   }
 
   // =============== main loop ===============

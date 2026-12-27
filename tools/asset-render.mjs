@@ -1,24 +1,20 @@
 /**
  * Offline asset previewer.
  *
- * No GPU / WebGL / headless browser exists in this sandbox, so this is a small
- * software rasteriser (perspective projection, z-buffer, head-light + rim
- * shading) that walks the *real* meshes produced by the game: `makeSoldier()`
- * posed through the real `soldierPose()` solver, `makeWeapon()`, and
- * `buildMap()`. Albedo is approximated per material from its base-colour map.
+ * No GPU / WebGL / headless browser exists in this sandbox, so this renders the
+ * *real* meshes with the software rasteriser in `tools/raster.mjs`:
+ * `makeSoldier()` posed through the real `soldierPose()` solver, `makeWeapon()`,
+ * and the environment from `buildMap()`. Materials are shaded from their own
+ * base-colour map, with a directional shadow map, key/fill/rim lighting and a
+ * Reinhard tone curve.
  *
- * It is not an engine screenshot — no procedural normal maps, no PMREM, no
- * shadows, no post — but every triangle, part and material assignment is the
- * one that ships.
- *
- *   node tools/asset-render.mjs           # writes docs/assets-preview.png,
- *                                         #        docs/characters.png,
- *                                         #        docs/characters-ingame.png
+ *   node tools/asset-render.mjs
+ *     -> docs/characters.png, docs/characters-detail.png,
+ *        docs/characters-ingame.png, docs/assets-preview.png
  */
 import { createCanvas } from "@napi-rs/canvas";
-import { mkdir, writeFile } from "node:fs/promises";
+import { writeFile } from "node:fs/promises";
 
-/* ------------------------------------------------------------------ DOM shim */
 const G = globalThis;
 G.window = G;
 G.self = G;
@@ -45,213 +41,9 @@ const { makeSoldier, makeWeapon, HIP_Y, LEG_Y } = await import("../src/game/mode
 const { soldierPose } = await import("../src/game/anim");
 const { buildMap, BOXES } = await import("../src/game/map");
 const { WEAPONS } = await import("../src/game/config");
+const { createSurface, drawPass, buildShadow, toPng } = await import("./raster.mjs");
 
-/* ------------------------------------------------------------------ raster */
-const SS = 2;
-
-function makeSurface(w, h) {
-  const CW = w * SS, CH = h * SS;
-  return {
-    w, h, CW, CH,
-    col: new Float32Array(CW * CH * 3),
-    dep: new Float32Array(CW * CH),
-  };
-}
-
-const baseCache = new Map();
-/** approximate a material's albedo: bright maps carry colour, dark ones are detail */
-const srgbTmp = { r: 0, g: 0, b: 0 };
-function baseOf(mat) {
-  if (baseCache.has(mat.uuid)) return baseCache.get(mat.uuid);
-  // three stores material colours in linear space; bring them back to sRGB so
-  // the albedo we shade is the colour the artist actually picked
-  if (mat.color && mat.color.isColor) mat.color.getRGB(srgbTmp, THREE.SRGBColorSpace);
-  const c = mat.color && mat.color.isColor ? srgbTmp : { r: 0.7, g: 0.7, b: 0.7 };
-  let r = c.r, g = c.g, b = c.b;
-  const img = mat.map && mat.map.image;
-  if (img && img.width) {
-    try {
-      const d = img.getContext("2d").getImageData(0, 0, img.width, img.height).data;
-      let sr = 0, sg = 0, sb = 0, n = 0;
-      const step = Math.max(1, Math.floor((img.width * img.height) / 4096)) * 4;
-      for (let i = 0; i < d.length; i += step) { sr += d[i]; sg += d[i + 1]; sb += d[i + 2]; n++; }
-      const ar = sr / n / 255, ag = sg / n / 255, ab = sb / n / 255;
-      const lum = 0.2126 * ar + 0.7152 * ag + 0.0722 * ab;
-      if (lum > 0.35) { r *= ar; g *= ag; b *= ab; }
-    } catch { /* ignore */ }
-  }
-  const metal = mat.metalness ?? 0;
-  const chroma = Math.max(r, g, b) - Math.min(r, g, b);
-  if (metal > 0.5) {
-    if (chroma < 0.05 && Math.max(r, g, b) > 0.5) {
-      const t = Math.min(1, (metal - 0.5) * 1.6);
-      r = r * (1 - t) + 0.46 * t; g = g * (1 - t) + 0.49 * t; b = b * (1 - t) + 0.55 * t;
-    } else { r *= 0.82; g *= 0.82; b *= 0.82; }
-  }
-  const out = { r, g, b, metal };
-  baseCache.set(mat.uuid, out);
-  return out;
-}
-
-const LIGHT_DIR = new THREE.Vector3(-0.45, 0.82, 0.35).normalize();
-const tmpA = new THREE.Vector3(), tmpB = new THREE.Vector3(), tmpC = new THREE.Vector3();
-const nrm = new THREE.Vector3(), view = new THREE.Vector3(), light = new THREE.Vector3();
-const vp = new THREE.Matrix4();
-const eyeV = new THREE.Vector3();
-
-function clearCell(surf, x, y, w, h, top, bot) {
-  for (let py = y; py < y + h; py++) {
-    const t = (py - y) / Math.max(1, h - 1);
-    const r = top[0] + (bot[0] - top[0]) * t;
-    const g = top[1] + (bot[1] - top[1]) * t;
-    const b = top[2] + (bot[2] - top[2]) * t;
-    for (let px = x; px < x + w; px++) {
-      const i = (py * surf.CW + px) * 3;
-      surf.col[i] = r; surf.col[i + 1] = g; surf.col[i + 2] = b;
-      surf.dep[py * surf.CW + px] = 1e6;
-    }
-  }
-}
-
-/** draw `roots` into a cell with an explicit camera */
-function draw(surf, lx, ly, lw, lh, roots, cam, opts = {}) {
-  const { sky = [[0.105, 0.118, 0.135], [0.038, 0.042, 0.052]] } = opts;
-  const cx = lx * SS, cy = ly * SS, cw = lw * SS, chh = lh * SS;
-  clearCell(surf, cx, cy, cw, chh, sky[0], sky[1]);
-
-  const camObj = new THREE.PerspectiveCamera(cam.fov, cw / chh, 0.01, 400);
-  camObj.position.copy(cam.eye);
-  camObj.up.set(0, 1, 0);
-  camObj.lookAt(cam.target);
-  camObj.updateMatrixWorld();
-  camObj.updateProjectionMatrix();
-  vp.multiplyMatrices(camObj.projectionMatrix, camObj.matrixWorldInverse);
-  eyeV.copy(cam.eye);
-
-  for (const root of roots) {
-    root.updateMatrixWorld(true);
-    root.traverse((node) => {
-      const mesh = node;
-      if (!mesh.isMesh || !mesh.visible) return;
-      const geo = mesh.geometry;
-      const pos = geo.attributes.position;
-      if (!pos) return;
-      const idx = geo.index;
-      const m = mesh.matrixWorld;
-      const c = baseOf(mesh.material);
-      const inst = mesh.isInstancedMesh ? mesh.count : 1;
-      const n = idx ? idx.count : pos.count;
-      for (let k = 0; k < inst; k++) {
-        if (mesh.isInstancedMesh) {
-          mesh.getMatrixAt(k, vp2);
-          vp2.premultiply(m);
-        } else vp2.copy(m);
-        for (let i = 0; i < n; i += 3) {
-          const ia = idx ? idx.getX(i) : i;
-          const ib = idx ? idx.getX(i + 1) : i + 1;
-          const ic = idx ? idx.getX(i + 2) : i + 2;
-          tmpA.fromBufferAttribute(pos, ia).applyMatrix4(vp2);
-          tmpB.fromBufferAttribute(pos, ib).applyMatrix4(vp2);
-          tmpC.fromBufferAttribute(pos, ic).applyMatrix4(vp2);
-          tri(surf, cx, cy, cw, chh, tmpA, tmpB, tmpC, c);
-        }
-      }
-    });
-  }
-}
-
-const vp2 = new THREE.Matrix4();
-
-function tri(surf, cx, cy, cw, chh, A, B, C, mat) {
-  const p = [0, 0, 0, 0, 0, 0, 0, 0, 0];
-  const v = new THREE.Vector3();
-  const pts = [A, B, C];
-  for (let k = 0; k < 3; k++) {
-    v.copy(pts[k]).applyMatrix4(vp);
-    if (v.z > 1 || v.z < -1) return;
-    p[k * 3] = cx + (v.x * 0.5 + 0.5) * cw;
-    p[k * 3 + 1] = cy + (0.5 - v.y * 0.5) * chh;
-    p[k * 3 + 2] = v.z;
-  }
-  nrm.copy(B).sub(A).cross(new THREE.Vector3().copy(C).sub(A)).normalize();
-  const centroid = new THREE.Vector3().addVectors(A, B).add(C).multiplyScalar(1 / 3);
-  view.copy(eyeV).sub(centroid).normalize();
-  if (nrm.dot(view) < 0) nrm.negate();
-  const key = Math.max(0, nrm.dot(light.copy(view).multiplyScalar(0.62).add(LIGHT_DIR.clone().multiplyScalar(0.38)).normalize()));
-  const rim = Math.pow(1 - Math.min(1, Math.max(0, nrm.dot(view))), 4);
-  let shade = 0.2 + 0.72 * key;
-  shade += mat.metal * 0.3 * Math.pow(Math.max(0, nrm.dot(light)), 6);
-  const rr = Math.min(1, mat.r * shade + rim * 0.2);
-  const gg = Math.min(1, mat.g * shade + rim * 0.22);
-  const bb = Math.min(1, mat.b * shade + rim * 0.26);
-
-  const x0 = p[0], y0 = p[1], z0 = p[2];
-  const x1 = p[3], y1 = p[4], z1 = p[5];
-  const x2 = p[6], y2 = p[7], z2 = p[8];
-  const area = (x1 - x0) * (y2 - y0) - (x2 - x0) * (y1 - y0);
-  if (Math.abs(area) < 1e-9) return;
-  const minX = Math.max(cx, Math.floor(Math.min(x0, x1, x2)));
-  const maxX = Math.min(cx + cw - 1, Math.ceil(Math.max(x0, x1, x2)));
-  const minY = Math.max(cy, Math.floor(Math.min(y0, y1, y2)));
-  const maxY = Math.min(cy + chh - 1, Math.ceil(Math.max(y0, y1, y2)));
-  if (minX > maxX || minY > maxY) return;
-  const inv = 1 / area;
-  for (let py = minY; py <= maxY; py++) {
-    const sy = py + 0.5;
-    for (let px = minX; px <= maxX; px++) {
-      const sx = px + 0.5;
-      const w0 = ((x1 - sx) * (y2 - sy) - (x2 - sx) * (y1 - sy)) * inv;
-      if (w0 < 0) continue;
-      const w1 = ((x2 - sx) * (y0 - sy) - (x0 - sx) * (y2 - sy)) * inv;
-      if (w1 < 0) continue;
-      const w2 = 1 - w0 - w1;
-      if (w2 < 0) continue;
-      const z = w0 * z0 + w1 * z1 + w2 * z2;
-      const di = py * surf.CW + px;
-      if (z >= surf.dep[di]) continue;
-      surf.dep[di] = z;
-      const ci = di * 3;
-      surf.col[ci] = rr; surf.col[ci + 1] = gg; surf.col[ci + 2] = bb;
-    }
-  }
-}
-
-function cameraFor(box, dir, opts = {}) {
-  const { fit = 1.05, fov = 22, aspect = 1, targetOffset = null } = opts;
-  const center = box.getCenter(new THREE.Vector3());
-  if (targetOffset) center.add(targetOffset);
-  const size = box.getSize(new THREE.Vector3());
-  const half = Math.max(size.x, size.y, size.z) * 0.5;
-  const vfov = (fov * Math.PI) / 180;
-  const hfov = 2 * Math.atan(Math.tan(vfov / 2) * aspect);
-  const d = Math.max(half / Math.tan(hfov / 2), half / Math.tan(vfov / 2)) * fit;
-  return { eye: center.clone().add(dir.clone().normalize().multiplyScalar(d)), target: center, fov };
-}
-
-function toPng(surf, path, labels) {
-  const raw = createCanvas(surf.CW, surf.CH);
-  const ctx = raw.getContext("2d");
-  const image = ctx.createImageData(surf.CW, surf.CH);
-  const tm = (x) => Math.round(Math.pow(Math.min(1, x / (1 + x)), 1 / 2.2) * 255);
-  for (let i = 0, n = surf.CW * surf.CH; i < n; i++) {
-    image.data[i * 4] = tm(surf.col[i * 3] * 1.15);
-    image.data[i * 4 + 1] = tm(surf.col[i * 3 + 1] * 1.15);
-    image.data[i * 4 + 2] = tm(surf.col[i * 3 + 2] * 1.15);
-    image.data[i * 4 + 3] = 255;
-  }
-  ctx.putImageData(image, 0, 0);
-
-  const out = createCanvas(surf.w, surf.h);
-  const octx = out.getContext("2d");
-  octx.imageSmoothingEnabled = true;
-  octx.drawImage(raw, 0, 0, surf.w, surf.h);
-  for (const l of labels) {
-    octx.font = l.font ?? "600 13px sans-serif";
-    octx.fillStyle = l.color ?? "rgba(235,240,245,0.92)";
-    octx.fillText(l.text, l.x, l.y);
-  }
-  return writeFile(path, out.toBuffer("image/png")).then(() => console.log("wrote", path));
-}
+const out = (p) => new URL("../docs/" + p, import.meta.url);
 
 /* ------------------------------------------------------------------ actors */
 const IDLE_WALK = {
@@ -285,22 +77,32 @@ function posedSoldier(color, weapon, state, variant) {
   return s;
 }
 
+/** camera that frames a box from a direction, with a fit margin */
+function cameraFor(box, dir, { fit = 1.05, fov = 22, aspect = 1 } = {}) {
+  const center = box.getCenter(new THREE.Vector3());
+  const size = box.getSize(new THREE.Vector3());
+  const half = Math.max(size.x, size.y, size.z) * 0.5;
+  const vfov = (fov * Math.PI) / 180;
+  const hfov = 2 * Math.atan(Math.tan(vfov / 2) * aspect);
+  const d = Math.max(half / Math.tan(hfov / 2), half / Math.tan(vfov / 2)) * fit;
+  return { eye: center.clone().add(dir.clone().normalize().multiplyScalar(d)), target: center, fov };
+}
+
+const SKY = [[0.34, 0.44, 0.60], [0.09, 0.09, 0.10]];
+
 /* ================================================================= characters */
 {
   const W = 1600, H = 1024;
-  const surf = makeSurface(W, H);
-  const PAD = 12;
-  const cols = 4;
+  const surf = createSurface(W, H);
+  const PAD = 12, cols = 4;
   const cw = Math.floor((W - PAD * (cols + 1)) / cols);
   const rowH = 470;
   const labels = [];
-
   const views = {
     front: new THREE.Vector3(-0.36, 0.1, -0.93),
     side: new THREE.Vector3(-0.97, 0.1, -0.12),
     back: new THREE.Vector3(0.3, 0.12, 0.95),
   };
-
   const rows = [
     { tag: "MULTIPLAYER \u00b7 standard soldier (shared by every player)", color: 0x2563eb, variant: "mp", weapon: "m4a1" },
     { tag: "INFINITE MODE \u00b7 raider variant", color: 0x7f1d1d, variant: "infinite", weapon: "ak47" },
@@ -309,108 +111,46 @@ function posedSoldier(color, weapon, state, variant) {
   rows.forEach((row, ri) => {
     const y = PAD + 18 + ri * (rowH + PAD);
     labels.push({ text: row.tag, x: PAD + 6, y: PAD + 12 + ri * (rowH + PAD) });
-    [
-      ["front", IDLE],
-      ["side", IDLE_WALK],
-      ["back", IDLE],
-    ].forEach(([name, state], ci) => {
+    [["front", IDLE], ["side", IDLE_WALK], ["back", IDLE]].forEach(([name, state], ci) => {
       const root = posedSoldier(row.color, row.weapon, state, row.variant).group;
       const box = new THREE.Box3().setFromObject(root);
       const cam = cameraFor(box, views[name], { fit: 1.02, aspect: cw / rowH, fov: 20 });
-      draw(surf, PAD + ci * (cw + PAD), y, cw, rowH, [root], cam);
+      const center = box.getCenter(new THREE.Vector3());
+      const shadow = buildShadow([root], { center, radius: 1.3, res: 768, dir: new THREE.Vector3(-0.45, 0.85, 0.3) });
+      drawPass(surf, { x: PAD + ci * (cw + PAD), y, w: cw, h: rowH }, [root], cam, { clear: true, sky: SKY, shadow });
       labels.push({ text: name.toUpperCase(), x: PAD + ci * (cw + PAD) + 8, y: y + rowH - 10, font: "600 12px sans-serif" });
     });
-    // close-up bust
-    const root = posedSoldier(row.color, row.weapon, IDLE, row.variant).group;
-    const box = new THREE.Box3().setFromObject(root);
-    const cam = cameraFor(box, new THREE.Vector3(-0.3, 0.05, -0.95), {
-      fit: 0.44, aspect: cw / rowH, fov: 20, targetOffset: new THREE.Vector3(0, 0.52, 0),
-    });
-    draw(surf, PAD + 3 * (cw + PAD), y, cw, rowH, [root], cam);
+    const parts = posedSoldier(row.color, row.weapon, IDLE, row.variant);
+    const root = parts.group;
+    // frame the head *and* the shoulders so the helmet, face and collar all read
+    const headBox = new THREE.Box3().setFromObject(parts.head);
+    const head = headBox.getCenter(new THREE.Vector3());
+    head.y -= 0.16;
+    const cam = {
+      eye: head.clone().add(new THREE.Vector3(-0.32, 0.14, -0.95).normalize().multiplyScalar(1.32)),
+      target: head,
+      fov: 34,
+    };
+    const shadow = buildShadow([root], { center: head, radius: 0.75, res: 768, dir: new THREE.Vector3(-0.45, 0.85, 0.3) });
+    drawPass(surf, { x: PAD + 3 * (cw + PAD), y, w: cw, h: rowH }, [root], cam, { clear: true, sky: SKY, shadow });
     labels.push({ text: "CLOSE-UP", x: PAD + 3 * (cw + PAD) + 8, y: y + rowH - 10, font: "600 12px sans-serif" });
   });
-
   labels.push({
-    text: "software render of the shipped meshes \u2014 flat material albedo, no engine textures / lighting / shadows",
-    x: PAD + 4, y: H - 6, font: "600 11px sans-serif", color: "rgba(150,160,175,0.95)",
+    text: "software render of the shipped meshes \u2014 material albedo maps, directional shadows, no engine post",
+    x: PAD + 4, y: H - 6, font: "600 11px sans-serif", color: "rgba(170,180,195,0.95)",
   });
-  await toPng(surf, new URL("../docs/characters.png", import.meta.url).pathname, labels);
-}
-
-/* ================================================================= in-map */
-{
-  const W = 1600, H = 900;
-  const surf = makeSurface(W, H);
-  const scene = new THREE.Scene();
-  buildMap(scene, "high");
-
-  const actors = [
-    { color: 0x2563eb, variant: "mp", weapon: "m4a1", x: -1.35, z: 0.15, yaw: 0.42, state: IDLE },
-    { color: 0xea580c, variant: "mp", weapon: "ak47", x: 0.85, z: 0.95, yaw: -0.2, state: IDLE_WALK },
-    { color: 0x7f1d1d, variant: "infinite", weapon: "ak47", x: 2.75, z: 1.7, yaw: 0.12, state: IDLE },
-  ];
-  for (const a of actors) {
-    const g = posedSoldier(a.color, a.weapon, a.state, a.variant).group;
-    g.position.set(a.x, 0, a.z);
-    g.rotation.y = a.yaw;
-    scene.add(g);
-  }
-  scene.updateMatrixWorld(true);
-
-  /* pick a camera that (a) is not inside map geometry and (b) has a clear line
-     to all three characters — a real gameplay-distance shot instead of a guess */
-  const segHitsBox = (ax, az, bx, bz) => {
-    for (const box of BOXES) {
-      const x0 = box.x - box.w / 2, x1 = box.x + box.w / 2;
-      const z0 = box.z - box.d / 2, z1 = box.z + box.d / 2;
-      const dx = bx - ax, dz = bz - az;
-      let t0 = 0, t1 = 1;
-      for (const [p0, p1, o, dv] of [[x0, x1, ax, dx], [z0, z1, az, dz]]) {
-        if (Math.abs(dv) < 1e-6) { if (o < p0 || o > p1) { t0 = 2; break; } continue; }
-        let ta = (p0 - o) / dv, tb = (p1 - o) / dv;
-        if (ta > tb) [ta, tb] = [tb, ta];
-        t0 = Math.max(t0, ta); t1 = Math.min(t1, tb);
-        if (t0 > t1) break;
-      }
-      if (t0 <= t1) return true;
-    }
-    return false;
-  };
-  const insideBox = (x, z, pad = 0.35) =>
-    BOXES.some((b) => b.h > 1.4 && x > b.x - b.w / 2 - pad && x < b.x + b.w / 2 + pad &&
-      z > b.z - b.d / 2 - pad && z < b.z + b.d / 2 + pad);
-
-  let eye = null;
-  let target = new THREE.Vector3(0.4, 1.05, 1.6);
-  outer:
-  for (let r = 4.4; r <= 8.4; r += 0.7) {
-    for (let a = 0; a < Math.PI * 2; a += Math.PI / 12) {
-      const ex = target.x + Math.cos(a) * r, ez = target.z + Math.sin(a) * r;
-      if (insideBox(ex, ez)) continue;
-      if (actors.some((p) => segHitsBox(ex, ez, p.x, p.z))) continue;
-      eye = new THREE.Vector3(ex, 1.62, ez);
-      break outer;
-    }
-  }
-  if (!eye) eye = new THREE.Vector3(target.x, 1.62, target.z + 6);
-  const cam = { eye, target, fov: 40 };
-  draw(surf, 0, 0, W, H, [scene], cam, { sky: [[0.28, 0.36, 0.46], [0.16, 0.15, 0.13]] });
-
-  await toPng(surf, new URL("../docs/characters-ingame.png", import.meta.url).pathname, [
-    { text: "same three characters inside the real map geometry (buildMap, ultra detail) \u2014 offline clay render", x: 16, y: H - 16, font: "600 12px sans-serif", color: "rgba(255,255,255,0.85)" },
-  ]);
+  await writeFile(out("characters.png"), toPng(surf, "", labels));
+  console.log("wrote docs/characters.png");
 }
 
 /* ================================================================= detail */
 {
   const W = 1600, H = 460;
-  const surf = makeSurface(W, H);
-  const PAD = 12;
-  const cols = 4;
+  const surf = createSurface(W, H);
+  const PAD = 12, cols = 4;
   const cw = Math.floor((W - PAD * (cols + 1)) / cols);
   const chh = H - PAD * 2;
   const labels = [];
-  /* explicit eye/target pairs: deterministic framing, no fit heuristics */
   const cells = [
     { tag: "MP \u00b7 head + netted helmet", v: "mp", w: "m4a1", color: 0x2563eb, t: [0, 1.63, -0.02], e: [-0.34, 1.68, -0.95] },
     { tag: "MP \u00b7 hands, grip, chest rig", v: "mp", w: "m4a1", color: 0x2563eb, t: [0.06, 1.24, -0.34], e: [0.66, 1.36, -0.98] },
@@ -422,23 +162,64 @@ function posedSoldier(color, weapon, state, variant) {
     const s = posedSoldier(c.color, c.w, IDLE, c.v);
     const eye = new THREE.Vector3(...c.e);
     const target = new THREE.Vector3(...c.t);
-    draw(surf, x, PAD, cw, chh, [s.group], { eye, target, fov: 34 });
+    const shadow = buildShadow([s.group], { center: target, radius: 0.7, res: 768, dir: new THREE.Vector3(-0.45, 0.85, 0.3) });
+    drawPass(surf, { x, y: PAD, w: cw, h: chh }, [s.group], { eye, target, fov: 34 }, { clear: true, sky: SKY, shadow });
     labels.push({ text: c.tag, x: x + 8, y: PAD + 18, font: "600 13px sans-serif" });
   });
   labels.push({
-    text: "close-ups of the shipped geometry \u2014 offline render, no engine lighting",
-    x: PAD + 4, y: H - 4, font: "600 11px sans-serif", color: "rgba(150,160,175,0.95)",
+    text: "close-ups of the shipped geometry \u2014 albedo maps + shadow map, no engine post",
+    x: PAD + 4, y: H - 4, font: "600 11px sans-serif", color: "rgba(170,180,195,0.95)",
   });
-  await toPng(surf, new URL("../docs/characters-detail.png", import.meta.url).pathname, labels);
+  await writeFile(out("characters-detail.png"), toPng(surf, "", labels));
+  console.log("wrote docs/characters-detail.png");
+}
+
+/* ================================================================= in-map */
+{
+  const W = 1600, H = 900;
+  const surf = createSurface(W, H);
+  // keep the map and the actors apart: rays cast at the map must not stop on
+  // the actor being checked
+  const scene = new THREE.Group();
+  buildMap(scene, "high");
+  const crew = new THREE.Group();
+
+  // open courtyard between the deck and the camera, so nothing occludes them
+  const actors = [
+    { color: 0x2563eb, variant: "mp", weapon: "m4a1", x: -1.15, z: 3.9, yaw: 0.32, state: IDLE },
+    { color: 0xea580c, variant: "mp", weapon: "ak47", x: 0.85, z: 3.35, yaw: -0.12, state: IDLE_WALK },
+    { color: 0x7f1d1d, variant: "infinite", weapon: "ak47", x: 2.7, z: 4.1, yaw: 0.3, state: IDLE },
+  ];
+  for (const a of actors) {
+    const g = posedSoldier(a.color, a.weapon, a.state, a.variant).group;
+    g.position.set(a.x, 0, a.z);
+    g.rotation.y = a.yaw;
+    crew.add(g);
+  }
+  scene.updateMatrixWorld(true);
+  crew.updateMatrixWorld(true);
+
+  // fixed three-quarter vantage in the open courtyard; the camera sits high
+  // enough to see the ground plane and all three soldiers from the knees up
+  const target = new THREE.Vector3(0.7, 1.05, 3.85);
+  const eyePick = new THREE.Vector3(0.55, 1.72, 9.9);
+
+  const center = new THREE.Vector3(0.7, 0.9, 3.9);
+  const shadow = buildShadow([scene, crew], { center, radius: 9, res: 1400, dir: new THREE.Vector3(-0.42, 0.8, 0.35), far: 40 });
+  drawPass(surf, { x: 0, y: 0, w: W, h: H }, [scene, crew], { eye: eyePick, target, fov: 44 }, { clear: true, sky: [[0.42, 0.55, 0.72], [0.26, 0.22, 0.17]], shadow });
+
+  await writeFile(out("characters-ingame.png"), toPng(surf, "", [
+    { text: "three characters inside the real map geometry (buildMap) \u2014 offline render with a directional shadow map", x: 16, y: H - 16, font: "600 12px sans-serif", color: "rgba(255,255,255,0.85)" },
+  ]));
+  console.log("wrote docs/characters-ingame.png");
 }
 
 /* ================================================================= weapons */
 {
   const W = 1600, H = 1024;
-  const surf = makeSurface(W, H);
+  const surf = createSurface(W, H);
   const ids = Object.keys(WEAPONS);
-  const wPad = 10;
-  const wCols = 5;
+  const wPad = 10, wCols = 5;
   const wRows = Math.ceil(ids.length / wCols);
   const top = 16;
   const wW = Math.floor((W - wPad * (wCols + 1)) / wCols);
@@ -451,12 +232,14 @@ function posedSoldier(color, weapon, state, variant) {
     const g = makeWeapon(id);
     const box = new THREE.Box3().setFromObject(g);
     const cam = cameraFor(box, new THREE.Vector3(0.93, 0.26, 0.26), { fit: 1.06, aspect: wW / wH, fov: 20 });
-    draw(surf, x, y, wW, wH, [g], cam);
+    const shadow = buildShadow([g], { center: box.getCenter(new THREE.Vector3()), radius: 0.55, res: 512, dir: new THREE.Vector3(-0.4, 0.86, 0.32) });
+    drawPass(surf, { x, y, w: wW, h: wH }, [g], cam, { clear: true, sky: [[0.16, 0.18, 0.21], [0.06, 0.065, 0.075]], shadow });
     labels.push({ text: id, x: x + 8, y: y + 16, font: "600 13px sans-serif" });
   });
   labels.push({
-    text: "software geometry render of the shipped meshes \u2014 flat material colour, no engine textures / lighting",
-    x: 12, y: H - 6, font: "600 11px sans-serif", color: "rgba(150,160,175,0.95)",
+    text: "software geometry render of the shipped meshes \u2014 albedo maps + shadow map, no engine post",
+    x: 12, y: H - 6, font: "600 11px sans-serif", color: "rgba(170,180,195,0.95)",
   });
-  await toPng(surf, new URL("../docs/assets-preview.png", import.meta.url).pathname, labels);
+  await writeFile(out("assets-preview.png"), toPng(surf, "", labels));
+  console.log("wrote docs/assets-preview.png");
 }

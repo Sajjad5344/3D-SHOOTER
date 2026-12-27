@@ -410,30 +410,40 @@ material albedo, no engine lighting) — see `tools/asset-render.mjs`.*
     bedroll on top, netted steel helmet with a rolled rim and camo band, chin
     strap and ear cups, cream leather boots with laces and dark soles, bare
     hands with a wristwatch. Teams are told apart by a coloured armband and the
-    name plate — never by a different body. **21 meshes / 7,536 triangles.**
+    name plate — never by a different body. **22 meshes / 8,092 triangles.**
   * `"infinite"` — the survival raider: sand field jacket with the sleeves
     rolled to the elbow (bare forearms, leather wrist wraps), shemagh pulled over
     the mouth and knotted at the throat with a tail down the chest, short hair,
     black plate carrier with a shingle pouch and radio over the jacket, sand
     trousers, drop-leg holster, gaiters, dusty boots and a bedroll on the pack.
-    **23 meshes / 7,112 triangles.** (was 2,010 triangles before the pass)
-  * Both share the head model: brow, cheekbones, nose, mouth, jaw, eyes, ears and
-    neck, and both keep the exact joint positions the animation solver drives,
-    so `soldierPose()`, the hit boxes and the weapon holder are untouched.
+    **23 meshes / 7,788 triangles.** (was 2,010 triangles before the pass)
+  * Both share **one sculpted head** (`sculptHeadGeo()`): a 26×20 sphere
+    displaced analytically into a brow ridge, recessed eye sockets under a
+    heavy brow, a nose bridge flaring into a tip, cheekbones, a mouth crease,
+    a tapering jaw and a chin, with the normals recomputed after the sculpt.
+    Eyes, lids, brows and ears are the only added pieces — glued-on primitive
+    cheekbones and jaw blocks (which read as a mannequin) are gone. Both
+    variants keep the exact joint positions the animation solver drives, so
+    `soldierPose()`, the hit boxes and the weapon holder are untouched.
 
   ![character variants](docs/characters.png)
   ![character close-ups](docs/characters-detail.png)
   ![characters in the map](docs/characters-ingame.png)
 * **Material separation** is the point of the exercise: skin is a dielectric
   with a pore normal map and a warm sheen stand-in for subsurface scatter;
-  cordura has a woven normal + packed roughness/metalness map; leather is
-  pebbled and semi-gloss; team fabric uses a coarse sheen-mapped burlap; goggle
-  glass is a smoked clearcoat dielectric that mirrors the sky.
-* **First-person hands** (`engine.ts`) are built from the weapon's own muzzle
-  and grip data, so the support hand always lands on the handguard instead of a
-  hard-coded offset: leather palm, four two-phalanx fingers that curl around the
-  handguard, an opposed thumb, a composite knuckle plate and a rolled cuff into
-  a forearm.
+  cordura has a woven ripstop normal + packed roughness/metalness map; leather
+  is pebbled and semi-gloss; team fabric uses a coarse sheen-mapped burlap;
+  a dedicated **three-tone camouflage** map (macro patches, micro blotches,
+  flecks, fabric weave) covers the helmet and body armour; goggle glass is a
+  smoked clearcoat dielectric that mirrors the sky.
+* **Texture resolution** was raised in this pass, because the close-ups were
+  visibly soft: burlap / cordura / leather / camo are now baked at **512²**
+  (previously 256²) and skin at **320²** (was 192²), each still a full
+  albedo + normal + packed-roughness/metalness set. The extra bake costs about
+  0.2 s of start-up in total (≈300 ms for the five character maps, still baked
+  during the menu), and nothing changes per frame.
+* **First-person view model** (`viewmodel.ts`) is built from the weapon's own
+  muzzle, sight and grip data — see *First-person view model and ADS* below.
 * **Performance**: the detail pass roughly tripled character triangles, so
   soldiers beyond 38 m stop casting into the sun shadow map (cached per actor,
   one traverse on change). Close-up shading and shadows are untouched, and the
@@ -441,18 +451,70 @@ material albedo, no engine lighting) — see `tools/asset-render.mjs`.*
   casters, 51 materials).
 
 #### Reproducing the preview
-`tools/asset-render.mjs` is a dependency-free software rasteriser (perspective
-projection + z-buffer + lambert/rim shading) that walks the real merged meshes:
+`tools/asset-render.mjs` and `tools/fp-preview.mjs` share
+`tools/raster.mjs`, a dependency-free software rasteriser (perspective
+projection, z-buffer, per-pixel albedo maps, directional shadow map, lambert +
+rim shading, Reinhard tone curve) that walks the real merged meshes:
 soldiers posed through `soldierPose()`, weapons through `makeWeapon()`, and the
 environment through `buildMap()`. It writes `docs/characters.png`,
 `docs/characters-detail.png`, `docs/characters-ingame.png` and
-`docs/assets-preview.png`.
+`docs/assets-preview.png`; `tools/fp-preview.mjs` writes `docs/fp-view.png`
+and prints the ADS measurement table.
 It is a development tool only and is not part of the bundle:
 ```
 npx esbuild tools/asset-render.mjs --bundle --format=esm --platform=node \
   --outfile=.check/asset-render.bundle.mjs --external:three --external:@napi-rs/canvas \
   && node .check/asset-render.bundle.mjs   # needs dev-only @napi-rs/canvas
 ```
+
+### First-person view model and ADS — `src/game/viewmodel.ts`
+
+![first-person view model](docs/fp-view.png)
+
+*Offline render of the shipped view model over the real map geometry: hip AK-47,
+then ADS with a rifle, an SMG and a pistol. Measured by `tools/fp-preview.mjs`;
+the same numbers are printed by that command.*
+
+The arms in the player's hands are no longer slabs of the character mesh: the
+view model is assembled from the weapon itself plus purpose-built gloved arms.
+
+* **Built from the weapon, not offsets.** `buildViewModel(id)` returns the
+  merged weapon, the muzzle point, the rear **sight** point, the support-hand
+  point on the handguard and the magazine well. The support hand sits on the
+  real handguard point of that specific weapon (foregrip, magazine shroud or
+  rail) and the reload beat moves it down to the real magazine well.
+* **Arms:** a chamfered glove palm, four two-phalanx fingers curled to the
+  surface they hold, an opposed thumb, a composite knuckle plate, a rolled
+  cuff and a separate **forearm group** rotated down and outboard
+  (`drop` / `swing`) so the sleeve runs out of frame instead of pointing at the
+  camera. Materials: cordura sleeve, ribbed cuff, pebbled leather glove,
+  knuckle plate and a skin strip at the wrist.
+* **The stock is clipped, not pushed away.** The first version "fixed" the
+  ADS framing by holding the rifle further from the eye — which put the butt
+  stock *behind the near plane*, smearing the gun across the screen
+  (measured nearest vertex z = −0.048 m, i.e. behind the eye). `trimWeapon()`
+  now clips the view-model copy of each weapon with Sutherland–Hodgman against
+  the plane `sight.z + 0.105` (per-mesh private buffers, `userData.keepFull`
+  opt-out), so the player sees a shortened rifle the way retail shooters show
+  it, and the butt stock can never reach the eye. Nearest vertex is now
+  **+0.174 … +0.264 m** and screen coverage **9.8 – 10.4 %**.
+* **ADS is centred on the model's own rear sight,** not a class constant:
+  `adsPoseFromSight(category, sight, standoff)` derives the pose so the sight
+  lands on the reticle, then the engine tweaks per weapon (`AIM_LIFT`, the
+  sniper's scope overlay path is unchanged). Measured sight position at ADS
+  across 16:9, 4:3 and 21:9 — the sight stays inside **±0.02 NDC** of centre:
+
+| weapon | category | sight NDC (x, y) 16:9 | 4:3 | 21:9 | coverage | nearest z |
+| --- | --- | --- | --- | --- | --- | --- |
+| AK-47 | rifle | 0.009, 0.016 | 0.012, 0.016 | 0.007, 0.016 | 9.8 % | 0.174 m |
+| AUG | rifle | 0.009, 0.017 | 0.012, 0.017 | 0.007, 0.017 | 9.9 % | 0.264 m |
+| MP5 | SMG | 0.010, 0.018 | 0.013, 0.018 | 0.008, 0.018 | 10.1 % | 0.254 m |
+| Glock | pistol | 0.012, 0.022 | 0.016, 0.022 | 0.009, 0.022 | 10.4 % | 0.239 m |
+| AK-47 (hip) | rifle | 0.282, −0.288 | — | — | 7.6 % | 0.316 m |
+
+  Firing, movement, switching and the sniper scope overlay are untouched: the
+  view model is drawn in the existing `autoClear = false` overlay pass, so
+  `scene` → `clearDepth()` → `vmScene` still renders exactly as before.
 
 ### Environment — `src/game/map.ts`, `props.ts`, `geo.ts`
 * Sandstone boundary walls with plinths, coping stones, crenellations, stone

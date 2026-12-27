@@ -11,7 +11,7 @@ import * as THREE from "three";
 import { WEAPONS } from "./config";
 import { Merger } from "./geo";
 import { brass, gunmetal, gunmetalDark, gunWood, polymer, tinted } from "./materials";
-import { burlapTex, cloneTex, corduraTex, leatherTex, skinTex } from "./textures";
+import { burlapTex, camoTex, cloneTex, corduraTex, leatherTex, skinTex } from "./textures";
 
 /* ------------------------------------------------------------------ *
  * small material helpers (cached, shared between every instance)
@@ -702,6 +702,65 @@ function buildWeapon(id: string): THREE.Group {
   }
 }
 
+/**
+ * One continuous skull, sculpted analytically from a sphere: brow ridge, eye
+ * sockets, nose bridge and tip, cheekbones, mouth, tapering jaw and chin. Glued
+ * primitives always read as a mannequin from three metres, so the features are
+ * displaced into the surface itself and the normals are recomputed.
+ * ~1.1k triangles with a metric UV, one material.
+ */
+function sculptHeadGeo(): THREE.BufferGeometry {
+  const g = new THREE.SphereGeometry(0.1, 26, 20);
+  const pos = g.attributes.position as THREE.BufferAttribute;
+  const v = new THREE.Vector3();
+  const gauss = (d: number, s: number) => Math.exp(-(d * d) / s);
+  for (let i = 0; i < pos.count; i++) {
+    v.fromBufferAttribute(pos, i);
+    let x = v.x, y = v.y, z = v.z;
+    const nx = x / 0.1, ny = y / 0.1, nz = z / 0.1;
+
+    // cranium longer front-to-back, jaw narrower and shorter
+    z *= 1.07;
+    if (ny < 0.15) {
+      const t = Math.min(1, (0.15 - ny) / 1.05);
+      x *= 1 - 0.2 * t * t;
+      z *= 1 - 0.08 * t * t;
+      y += 0.004 * t * t;
+    }
+    // flatten the face plane, keep the back of the skull round
+    if (nz < 0) z *= 1 - 0.2 * Math.pow(-nz, 1.6);
+    // a slight overall vertical stretch reads more human than a ball
+    y *= 1.06;
+
+    const front = nz < -0.15 ? 1 : 0;
+    // nose: bridge tapering into a tip, plus nostril flare
+    const bridge = gauss(nx, 0.018) * (ny > -0.05 && ny < 0.3 ? 1 : 0) * gauss(ny - 0.12, 0.05);
+    const tip = gauss(nx, 0.03) * gauss(ny + 0.08, 0.012) * front;
+    z -= 0.019 * bridge + 0.012 * tip;
+    // brow ridge above the sockets
+    z -= 0.008 * gauss(ny - 0.3, 0.004) * front;
+    // eye sockets sit under the brow and are recessed
+    for (const sx of [-1, 1]) {
+      const sock = gauss(nx - sx * 0.32, 0.012) * gauss(ny - 0.14, 0.008);
+      z += 0.011 * sock;
+      // cheekbone under the outer eye corner
+      z -= 0.009 * gauss(nx - sx * 0.5, 0.02) * gauss(ny + 0.02, 0.012) * front;
+    }
+    // mouth line and the chin beneath it
+    z += 0.005 * gauss(nx, 0.03) * gauss(ny + 0.26, 0.004) * front;
+    z -= 0.007 * gauss(nx, 0.02) * gauss(ny + 0.52, 0.02) * front;
+    // temple flattening
+    x *= 1 - 0.06 * gauss(Math.abs(ny) - 0.35, 0.06);
+
+    pos.setXYZ(i, x, y, z);
+  }
+  // a touch larger overall: a soldier's head is ~1/7.5 of body height
+  g.scale(1.06, 1.06, 1.06);
+  g.computeVertexNormals();
+  g.computeBoundingSphere();
+  return g;
+}
+
 /* ------------------------------------------------------------------ *
  * soldiers
  * ------------------------------------------------------------------ */
@@ -856,6 +915,23 @@ const leatherMat = (color = 0x574439) =>
     });
   });
 
+/** camouflage shell: helmet covers and body armour */
+const camoMat = (color = 0x8a8f78) =>
+  once("camo" + color, () => {
+    const c = camoTex();
+    return new THREE.MeshPhysicalMaterial({
+      map: cloneTex(c.map, 1.6, 1.6),
+      normalMap: cloneTex(c.normalMap, 1.6, 1.6),
+      roughnessMap: cloneTex(c.rm, 1.6, 1.6),
+      color,
+      roughness: 1,
+      metalness: 0.02,
+      sheen: 0.3,
+      sheenRoughness: 0.8,
+      envMapIntensity: 0.9,
+    });
+  });
+
 /** organic surface: pore normal map + a warm sheen stand-in for subsurface */
 const skinMat = () =>
   once("skin", () => {
@@ -951,7 +1027,7 @@ export function makeSoldier(color = 0x888888, name?: string, scale = 1, variant:
   const boot = leatherMat(mp ? 0xd3c8ad : 0x53412f);
   const hair = hairMat(mp ? 0x2a1f18 : 0x1e1712);
   const scarf = scarfMat(mp ? 0x8a8a6a : 0x6f6a48);
-  const net = netMat(mp ? 0x46503a : 0x2c2f2b);
+  const net = mp ? camoMat(0x9aa08a) : netMat(0x2c2f2b);
   const accent = accentMat(color);
 
   /** webbing loop / strap: tiny boxes that read as MOLLE rows up close */
@@ -1167,22 +1243,19 @@ export function makeSoldier(color = 0x888888, name?: string, scale = 1, variant:
   spine.add(head);
   head.add(
     part("head:" + V, (m) => {
-      // skull, cheekbones, jaw, brow, nose, ears
-      m.add(new THREE.SphereGeometry(0.098, 14, 11), skin, { y: 0.09, sy: 1.12, sz: 1.02 });
-      m.addChamfer(0.145, 0.1, 0.15, 0.04, skin, { y: 0.012, z: -0.012 }, 5);
-      m.addChamfer(0.135, 0.05, 0.135, 0.024, skin, { y: -0.035, z: -0.02 }, 8);      // chin/jaw mass
+      // one sculpted skull (sculptHeadGeo) with real brow, sockets, nose,
+      // cheekbones, mouth, jaw and chin — instead of primitives glued together
+      m.add(sculptHeadGeo(), skin, { y: 0.088 });
       for (const sx of [-1, 1]) {
-        m.add(new THREE.SphereGeometry(0.036, 8, 6), skin, { x: sx * 0.052, y: 0.055, z: -0.072, sz: 0.7 });  // cheekbone
-        m.addChamfer(0.02, 0.028, 0.026, 0.007, skin, { x: sx * 0.058, y: 0.132, z: -0.072, rz: sx * 0.14 }, 12); // brow ridge
-        m.add(new THREE.SphereGeometry(0.0098, 8, 6), hair, { x: sx * 0.034, y: 0.099, z: -0.0875, sz: 0.7 }); // eye
-        m.addChamfer(0.02, 0.004, 0.007, 0.0015, hair, { x: sx * 0.036, y: 0.1135, z: -0.0915, rz: -sx * 0.1 }, 14); // brow
-        m.addChamfer(0.026, 0.012, 0.012, 0.005, skin, { x: sx * 0.034, y: 0.089, z: -0.0875 }, 16);            // lower lid pad
-        m.addChamfer(0.018, 0.045, 0.03, 0.008, skin, { x: sx * 0.095, y: 0.075, z: 0.005 }, 10);             // ear
+        // eyes seated inside the sculpted sockets
+        m.add(new THREE.SphereGeometry(0.0122, 10, 8), hair, { x: sx * 0.033, y: 0.101, z: -0.082, sz: 0.75 });
+        m.addChamfer(0.026, 0.006, 0.009, 0.0025, hair, { x: sx * 0.034, y: 0.121, z: -0.0935, rz: -sx * 0.16 }, 14);
+        m.addChamfer(0.024, 0.011, 0.012, 0.005, skin, { x: sx * 0.033, y: 0.0875, z: -0.083 }, 16);
+        m.addChamfer(0.018, 0.044, 0.028, 0.008, skin, { x: sx * 0.088, y: 0.078, z: 0.006 }, 10);   // ear
       }
-      m.addChamfer(0.028, 0.052, 0.036, 0.01, skin, { y: 0.072, z: -0.1 }, 12);       // nose bridge
-      m.addChamfer(0.032, 0.02, 0.02, 0.008, skin, { y: 0.045, z: -0.104 }, 14);      // nose tip
-      m.addBox(0.042, 0.008, 0.012, hair, { y: 0.022, z: -0.09 }, 14);                // mouth line
-      m.addChamfer(0.03, 0.014, 0.014, 0.005, skin, { y: 0.004, z: -0.086 }, 14);     // lower lip / chin
+      m.addBox(0.026, 0.005, 0.007, hair, { y: 0.058, z: -0.0815 }, 14);            // mouth
+      m.addChamfer(0.019, 0.007, 0.009, 0.003, skin, { y: 0.049, z: -0.079 }, 14);   // lower lip
+
 
       if (mp) {
         // cropped hair: nape and sideburns only, the helmet covers the crown
@@ -1191,11 +1264,12 @@ export function makeSoldier(color = 0x888888, name?: string, scale = 1, variant:
           m.addChamfer(0.014, 0.05, 0.05, 0.006, hair, { x: sx * 0.088, y: 0.075, z: -0.012 }, 12);
         }
         /* --- netted steel helmet --- */
-        m.add(new THREE.SphereGeometry(0.121, 16, 10, 0, Math.PI * 2, 0, Math.PI * 0.56), net, { y: 0.135, sy: 1.02, sz: 1.08 });
-        m.addCyl(0.124, 0.129, 0.026, 18, net, { y: 0.152 }, 7);                      // rolled rim
+        m.add(new THREE.SphereGeometry(0.128, 20, 12, 0, Math.PI * 2, 0, Math.PI * 0.55), net, { y: 0.142, sy: 1.0, sz: 1.06 });
+        m.addCyl(0.131, 0.135, 0.024, 20, net, { y: 0.158 }, 7);                      // rolled rim
         // camouflage band around the shell, plus a couple of netting straps
-        m.addCyl(0.1225, 0.1245, 0.032, 18, gear, { y: 0.128 }, 9);
-        m.addBox(0.07, 0.01, 0.014, net, { y: 0.196, z: -0.09, rx: 0.35 }, 16);   // cover seam tab
+        m.addCyl(0.1295, 0.1315, 0.03, 20, gear, { y: 0.134 }, 9);
+        m.addBox(0.07, 0.01, 0.014, net, { y: 0.204, z: -0.095, rx: 0.35 }, 16);   // cover seam tab
+        m.addChamfer(0.19, 0.016, 0.062, 0.008, net, { y: 0.126, z: -0.086, rx: 0.16 }, 10);   // front brim
         for (const sx of [-1, 1]) {
           // chin strap and buckle
           m.addBox(0.012, 0.115, 0.012, net, { x: sx * 0.1, y: 0.03, z: 0.012, rz: -sx * 0.1 }, 10);
@@ -1213,11 +1287,11 @@ export function makeSoldier(color = 0x888888, name?: string, scale = 1, variant:
         m.addChamfer(0.08, 0.16, 0.03, 0.012, scarf, { x: -0.045, y: -0.14, z: -0.062, rz: 0.16, rx: -0.12 }, 7);
         m.addChamfer(0.06, 0.1, 0.026, 0.01, scarf, { x: 0.02, y: -0.12, z: 0.06, rz: -0.2 }, 8);
         // short hair: a shell proud of the skull, hairline just above the brow
-        m.add(new THREE.SphereGeometry(0.1045, 14, 10, 0, Math.PI * 2, 0, Math.PI * 0.42), hair, { y: 0.092, sy: 1.06, sz: 1.02 });
-        m.addChamfer(0.12, 0.045, 0.05, 0.014, hair, { y: 0.05, z: 0.082 }, 8);
+        m.add(new THREE.SphereGeometry(0.1145, 16, 11, 0, Math.PI * 2, 0, Math.PI * 0.44), hair, { y: 0.094, sy: 1.05, sz: 1.02 });
+        m.addChamfer(0.13, 0.05, 0.055, 0.014, hair, { y: 0.05, z: 0.084 }, 8);
         // black headband over the forehead
-        m.addCyl(0.103, 0.106, 0.03, 16, hair, { y: 0.128, sz: 1.02 }, 8);
-        m.addBox(0.03, 0.024, 0.02, hair, { x: -0.075, y: 0.128, z: 0.055, ry: 0.4 }, 14);
+        m.addCyl(0.1115, 0.114, 0.022, 18, hair, { y: 0.156, sz: 1.02 }, 8);
+        m.addBox(0.026, 0.02, 0.018, hair, { x: -0.082, y: 0.156, z: 0.055, ry: 0.4 }, 14);
       }
       // neck (over the scarf)
       m.addCyl(0.05, 0.056, 0.06, 10, mp ? skin : scarf, { y: -0.055 }, 8);

@@ -803,7 +803,7 @@ const N_FAB = new Noise(131);
 export const burlapTex = () =>
   cached("burlap", () =>
     bake(
-      256,
+      512,
       (u, v, o) => {
         const n = N_FAB;
         const weaveU = Math.sin(u * TAU * 42);
@@ -831,7 +831,7 @@ export const burlapTex = () =>
 export const corduraTex = () =>
   cached("cordura", () =>
     bake(
-      256,
+      512,
       (u, v, o) => {
         const n = N_FAB;
         // fine warp/weft plus the heavier ripstop grid every 32 px
@@ -853,11 +853,41 @@ export const corduraTex = () =>
     ),
   );
 
+/** three-tone camouflage: blotchy woodland/desert pattern over a fabric weave */
+export const camoTex = () =>
+  cached("camo", () =>
+    bake(
+      384,
+      (u, v, o) => {
+        const n = N_FAB;
+        const warp = Math.sin(u * TAU * 110);
+        const weft = Math.sin(v * TAU * 110);
+        const weave = (warp * 0.5 + 0.5) * (weft * 0.5 + 0.5);
+        // two overlapping blotch fields give the classic macro/micro patches
+        const a = n.fbm(u * 1.1, v * 1.1, 3, 4);
+        const b = n.fbm(u * 2.3 + 4.1, v * 2.3 + 1.7, 3, 7);
+        const dark = smoothstep(0.44, 0.56, a);
+        const light = smoothstep(0.52, 0.66, b) * (1 - dark);
+        const fleck = smoothstep(0.78, 0.9, n.fbm(u * 5.1 + 9, v * 5.1 + 2, 2, 9));
+        let r = 78, g = 84, bch = 62;                       // olive base
+        r = mix(r, 46, dark); g = mix(g, 50, dark); bch = mix(bch, 38, dark);
+        r = mix(r, 118, light); g = mix(g, 110, light); bch = mix(bch, 82, light);
+        r = mix(r, 104, fleck * 0.7); g = mix(g, 92, fleck * 0.7); bch = mix(bch, 64, fleck * 0.7);
+        const weaveMod = (weave - 0.5) * 10;
+        o.r = r + weaveMod; o.g = g + weaveMod; o.b = bch + weaveMod;
+        o.rough = 0.9 - weave * 0.05;
+        o.metal = 0.02;
+        o.h = 0.5 + (weave - 0.5) * 0.5 + (dark - 0.5) * 0.12;
+      },
+      3,
+    ),
+  );
+
 /** pebbled leather for boots and gloves — grain clusters plus a worn sheen */
 export const leatherTex = () =>
   cached("leather", () =>
     bake(
-      256,
+      512,
       (u, v, o) => {
         const n = N_FAB;
         const pebble = n.fbm(u * 1.0, v * 1.0, 4, 26);
@@ -878,7 +908,7 @@ export const leatherTex = () =>
 export const skinTex = () =>
   cached("skin", () =>
     bake(
-      192,
+      320,
       (u, v, o) => {
         const n = N_FAB;
         const pore = n.value2(u, v, 150, 150);
