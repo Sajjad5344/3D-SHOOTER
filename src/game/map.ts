@@ -1,13 +1,19 @@
 import * as THREE from "three";
-import { boxGeo, Merger } from "./geo";
+import { boxGeo, chamferGeo, cylGeo, Merger } from "./geo";
+import {
+  addACUnit, addBlindArch, addButtress, addCornice, addDish, addLoophole, addMerlon,
+  addStairs, addTank, archRingGeo, cableSagGeo, faceOf, facePoint, tubePathGeo,
+  type FaceFrame,
+} from "./architecture";
+import { envDecalMaterial, hazardStripeMaterial } from "./envAssets";
 import { crateWood, crateWoodDark } from "./materials";
 import {
-  brick, concrete, concreteDark, groundSand, outerSand, plaster,
-  sandstone, sandstoneDark,
+  brick, concrete, concreteDark, groundSand, outerSand, paintedMetal, plaster,
+  rustedMetal, sandstone, sandstoneDark, tinted,
 } from "./materials";
 import {
-  DecalBatch, decalMaterialFor, distantScenery, grassField, makeAmmoBox,
-  makeAwning, makeCrate, makeDrum, makeJerseyBarrier, makeLantern, makePallet, makePipe,
+  DecalBatch, decalMaterialFor, distantScenery, distantTown, driftGeo, grassField, makeAmmoBox,
+  makeAwning, makeCrate, makeDrum, makeJerseyBarrier, makeLantern, makePallet,
   makeFlag, makePlanks, makeRubble, makeSandbagWall, makeTyre, makeWindow, mergeStatic, palmGrove,
   updateLanterns,
   pebbleField, rockField, shadowMaterial, shrubField,
@@ -130,220 +136,372 @@ function faceLocal(o: Box, face: string, along: number, y: number, offset = 0.03
   }
 }
 
-/** sun-baked sandstone boundary wall with plinth, coping, crenellations and fittings */
+/**
+ * Sun-baked sandstone boundary wall.
+ *
+ * Rebuilt around masonry *profiles* instead of one stretched cube: a battered
+ * two-step plinth, engaged pilasters with capitals, a real cornice under the
+ * coping, a blind arcade of recessed arches on the arena-facing side, arrow
+ * loops, chamfered merlons with weathered caps and a conduit run on brackets.
+ * The collision box and the coping height are unchanged.
+ */
 function buildWall(o: Box, decor: THREE.Object3D, rnd: () => number) {
   const g = new THREE.Group();
+  const m = new Merger();
   const boundary = o.h >= 6;
-  const capH = 0.22;
+  const capH = 0.26;
   const bodyH = o.h - capH;
+  const alongX = o.w >= o.d;
+  const faceName = innerFace(o);
+  const inner = faceOf(o, faceName);
+  const outer = faceOf(o, alongX ? (o.z >= 0 ? "nz" : "pz") : o.x >= 0 ? "nx" : "px");
+  // every wall gets its own weathered tint: identical materials on every face is
+  // what made the masonry read as one extruded shape
+  const tintSeed = Math.abs(Math.round(o.x * 13 + o.z * 7));
+  const tints = [0xf2ead9, 0xdccfb6, 0xd8c8ac];
+  const stone = tinted(sandstone(), "wallStone" + (tintSeed % tints.length), tints[tintSeed % tints.length]);
+  const darkStone = tinted(sandstoneDark(), "wallDark" + (tintSeed % tints.length), tints[(tintSeed + 2) % tints.length]);
+  const capStone = concreteDark();
 
-  const body = new THREE.Mesh(boxGeo(o.w, bodyH, o.d, wallUV), sandstone());
-  body.position.y = bodyH / 2;
-  g.add(body);
+  /* ---- mass: body + battered plinth + coping ---- */
+  m.addBox(o.w, bodyH, o.d, stone, { x: o.x, y: bodyH / 2, z: o.z }, wallUV);
+  m.add(chamferGeo(o.w + 0.3, 0.34, o.d + 0.3, 0.06, wallUV * 0.9), darkStone, { x: o.x, y: 0.17, z: o.z });
+  m.add(chamferGeo(o.w + 0.18, 0.24, o.d + 0.18, 0.05, wallUV * 0.9), stone, { x: o.x, y: 0.44, z: o.z });
+  // coping: chamfered cap plus a projecting cornice under it
+  m.add(chamferGeo(o.w + 0.3, capH, o.d + 0.3, 0.055, wallUV), capStone, { x: o.x, y: o.h - capH / 2, z: o.z });
+  addCornice(m, darkStone, inner, o.h - capH - 0.2, 0.2, 0.16);
+  addCornice(m, darkStone, outer, o.h - capH - 0.16, 0.16, 0.12);
 
-  // eroded plinth along the base
-  const plinth = new THREE.Mesh(boxGeo(o.w + 0.16, 0.5, o.d + 0.16, wallUV * 0.9), sandstoneDark());
-  plinth.position.y = 0.25;
-  g.add(plinth);
-
-  // capping stones: top face sits exactly on the collision height
-  const cap = new THREE.Mesh(boxGeo(o.w + 0.24, capH, o.d + 0.24, wallUV), concreteDark());
-  cap.position.y = o.h - capH / 2;
-  g.add(cap);
-
-  if (boundary) {
-    // crenellated parapet along the outer edge of the boundary wall
-    const merlons = new THREE.Group();
-    const long = Math.max(o.w, o.d);
-    const count = Math.max(2, Math.floor(long / 2.6));
-    const step = long / count;
-    const alongX = o.w >= o.d;
-    for (let i = 0; i < count; i++) {
-      const t = -long / 2 + step * (i + 0.5);
-      const merlon = new THREE.Mesh(boxGeo(alongX ? 1.1 : o.d, 0.62, alongX ? o.d : 1.1, wallUV), sandstone());
-      merlon.position.set(alongX ? t : 0, o.h + 0.31, alongX ? 0 : t);
-      merlon.castShadow = true;
-      merlon.receiveShadow = true;
-      merlons.add(merlon);
+  /* ---- vertical rhythm: engaged pilasters on the arena side ---- */
+  const len = inner.len;
+  const bays = Math.max(2, Math.round(len / 5.4));
+  const bay = len / bays;
+  for (let i = 0; i <= bays; i++) {
+    const a = -len / 2 + i * bay;
+    const p = facePoint(inner, a, 0, 0.09);
+    // shaft, capital and base of an engaged pilaster
+    m.add(chamferGeo(0.44, bodyH - 0.7, 0.26, 0.035, wallUV * 1.1), stone, { x: p.x, y: 0.62 + (bodyH - 0.7) / 2, z: p.z, ry: p.ry });
+    m.add(chamferGeo(0.58, 0.18, 0.34, 0.04, wallUV), darkStone, { x: p.x, y: bodyH - 0.6, z: p.z, ry: p.ry });
+    m.add(chamferGeo(0.56, 0.2, 0.32, 0.04, wallUV), darkStone, { x: p.x, y: 0.52, z: p.z, ry: p.ry });
+    if (boundary) {
+      // small stone corbel bracket under the cornice
+      m.add(chamferGeo(0.2, 0.28, 0.3, 0.03, wallUV), darkStone, { x: p.x, y: o.h - 1.15, z: p.z, ry: p.ry });
     }
-    g.add(merlons);
   }
 
-  // wall fittings mounted on the inner face (conduit run + lanterns)
+  /* ---- blind arcade + arrow loops (boundary walls only) ---- */
   if (boundary) {
-    const alongX = o.w >= o.d;
-    const inward = alongX ? -Math.sign(o.z) : -Math.sign(o.x);
-    const faceOff = (alongX ? o.d : o.w) / 2 + 0.08;
-    const len = (alongX ? o.w : o.d) * 0.55;
-    const yaw = alongX ? (inward > 0 ? Math.PI : 0) : inward > 0 ? Math.PI / 2 : -Math.PI / 2;
+    for (let i = 0; i < bays; i++) {
+      const a = -len / 2 + (i + 0.5) * bay;
+      addBlindArch(m, darkStone, capStone, inner, a, 2.62, Math.min(0.78, bay * 0.28), 1.05);
+      // arrow loop above each arch
+      addLoophole(m, darkStone, capStone, inner, a, 4.62);
+    }
+    // string courses tied into the arcade
+    addCornice(m, darkStone, inner, 2.28, 0.16, 0.1);
+    addCornice(m, darkStone, inner, 4.18, 0.14, 0.08);
+  } else {
+    // low interior walls: string course + a couple of recessed panels
+    addCornice(m, darkStone, inner, 1.72, 0.14, 0.09);
+    const panels = Math.max(1, Math.round(len / 3.2));
+    for (let i = 0; i < panels; i++) {
+      const a = -len / 2 + (i + 0.5) * (len / panels);
+      const p = facePoint(inner, a, 2.45, 0.03);
+      m.add(chamferGeo((len / panels) * 0.62, 0.9, 0.06, 0.03, 1.2), darkStone, { x: p.x, y: p.y, z: p.z, ry: p.ry });
+    }
+  }
 
-    const pipe = makePipe(len, 0.055);
-    pipe.rotation.y = yaw;
-    pipe.position.set(alongX ? 0 : inward * faceOff, 2.2, alongX ? inward * faceOff : 0);
-    g.add(pipe);
+  /* ---- crenellated parapet ---- */
+  if (boundary) {
+    const count = Math.max(2, Math.floor(len / 2.4));
+    const step = len / count;
+    for (let i = 0; i < count; i++) addMerlon(m, stone, capStone, outer, -len / 2 + step * (i + 0.5), o.h, 1.0, 0.62);
+    // inner parapet lip, lower than the merlons
+    const lip = facePoint(inner, 0, o.h + 0.18, -0.12);
+    m.add(chamferGeo(len, 0.36, 0.24, 0.04, wallUV), stone, { x: lip.x, y: lip.y, z: lip.z, ry: lip.ry });
+  }
+
+  /* ---- wall fittings: conduit run, junction boxes, lanterns ---- */
+  if (boundary) {
+    const p1 = facePoint(inner, -len * 0.42, 2.05, 0.14);
+    const p2 = facePoint(inner, len * 0.42, 2.05, 0.14);
+    m.add(tubePathGeo([
+      new THREE.Vector3(p1.x, p1.y, p1.z),
+      new THREE.Vector3((p1.x + p2.x) / 2, p1.y - 0.16, (p1.z + p2.z) / 2),
+      new THREE.Vector3(p2.x, p2.y, p2.z),
+    ], 0.055), rustedMetal(), {});
+    // brackets holding the conduit off the stone
+    const brackets = Math.max(2, Math.round(len / 4));
+    for (let i = 0; i <= brackets; i++) {
+      const a = -len * 0.42 + (len * 0.84 * i) / brackets;
+      const b = facePoint(inner, a, 2.05, 0.08);
+      m.add(chamferGeo(0.13, 0.1, 0.12, 0.02, 2), paintedMetal(), { x: b.x, y: b.y, z: b.z, ry: b.ry });
+    }
+    // junction box near one end
+    const box = facePoint(inner, -len * 0.28, 1.62, 0.12);
+    m.add(chamferGeo(0.42, 0.56, 0.22, 0.03, 2), paintedMetal(), { x: box.x, y: box.y, z: box.z, ry: box.ry });
+    m.add(chamferGeo(0.46, 0.05, 0.24, 0.02, 2), rustedMetal(), { x: box.x, y: box.y + 0.3, z: box.z, ry: box.ry });
 
     for (const side of [-1, 1]) {
+      const lp = facePoint(inner, side * len * 0.3, 3.15, 0.24);
       const lantern = makeLantern();
       lantern.scale.setScalar(1.5);
-      lantern.rotation.y = yaw;
-      lantern.position.set(
-        alongX ? side * 6.5 : inward * faceOff,
-        3.15,
-        alongX ? inward * faceOff : side * 6.5,
-      );
+      lantern.rotation.y = lp.ry;
+      lantern.position.set(lp.x, lp.y, lp.z);
       g.add(lantern);
-    }
-
-    // projecting stone string courses break up the very long wall faces
-    for (const yy of [2.8, 4.75]) {
-      const band = new THREE.Mesh(
-        boxGeo(alongX ? o.w : 0.2, 0.16, alongX ? 0.2 : o.d, wallUV),
-        sandstoneDark(),
-      );
-      band.position.set(
-        alongX ? 0 : inward * (o.w / 2),
-        yy,
-        alongX ? inward * (o.d / 2) : 0,
-      );
-      band.castShadow = true;
-      band.receiveShadow = true;
-      g.add(band);
+      // wrought arm the lantern hangs from
+      m.add(chamferGeo(0.09, 0.09, 0.42, 0.02, 2), rustedMetal(), { x: lp.x, y: lp.y + 0.52, z: lp.z, ry: lp.ry });
     }
   }
-  // stray rubble piled against the outside foot of long walls
+
+  /* ---- outer face: buttresses and a plinth band, so the wall reads from outside ---- */
+  {
+    const oLen = outer.len;
+    const count = Math.max(2, Math.round(oLen / 5.6));
+    for (let i = 0; i < count; i++) {
+      const a = -oLen / 2 + (i + 0.5) * (oLen / count);
+      addButtress(m, stone, darkStone, outer, a, 0.62, boundary ? 0.5 : 0.34, boundary ? o.h - 0.5 : o.h);
+    }
+    const band = facePoint(outer, 0, 0.62, 0.04);
+    m.add(chamferGeo(oLen, 0.2, 0.1, 0.03, wallUV), darkStone, { x: band.x, y: band.y, z: band.z, ry: band.ry });
+  }
+
+  // stray rubble piled against the foot of long walls
   if (o.w > 5 || o.d > 5) {
     const rubble = makeRubble(1.6, Math.floor(rnd() * 999), 7);
-    if (Math.abs(o.z) > Math.abs(o.x)) {
-      rubble.position.set(o.x + (rnd() - 0.5) * o.w * 0.6, 0, o.z + Math.sign(o.z) * (o.d / 2 + 0.45));
-    } else {
-      rubble.position.set(o.x + Math.sign(o.x) * (o.w / 2 + 0.45), 0, o.z + (rnd() - 0.5) * o.d * 0.6);
-    }
+    const side = rnd() > 0.5 ? 1 : -1;
+    const rp = facePoint(inner, side * (len / 2 - 1.2), 0, 0.34);
+    rubble.position.set(rp.x, 0, rp.z);
+    rubble.rotation.y = rnd() * 6;
     decor.add(rubble);
   }
-  // ---- surface relief: recessed stone courses and proud blocks. The static
-  // groups are merged per material, so this detail costs triangles only.
-  {
-    const alongX = o.w >= o.d;
-    const inward = alongX ? -Math.sign(o.z || 1) : -Math.sign(o.x || 1);
-    const faceW = alongX ? o.w : o.d;
-    const halfDepth = (alongX ? o.d : o.w) / 2;
-    for (const yy of [1.7, 3.4, 5.1, 6.8]) {
-      if (yy > o.h - 0.9) break;
-      const line = new THREE.Mesh(boxGeo(alongX ? faceW : 0.06, 0.05, alongX ? 0.06 : faceW, wallUV), sandstoneDark());
-      line.position.set(alongX ? 0 : inward * (halfDepth - 0.01), yy, alongX ? inward * (halfDepth - 0.01) : 0);
-      line.receiveShadow = true;
-      g.add(line);
-    }
-    const n = Math.max(4, Math.floor(faceW / 1.5));
-    for (let i = 0; i < n; i++) {
-      const along = -faceW / 2 + (i + 0.5) * (faceW / n) + (rnd() - 0.5) * 0.5;
-      const yy = 0.75 + Math.floor(rnd() * Math.max(1, (o.h - 1.6) / 0.6)) * 0.6;
-      const sw = 0.26 + rnd() * 0.36;
-      const sh = 0.15 + rnd() * 0.1;
-      const st = new THREE.Mesh(
-        boxGeo(alongX ? sw : 0.07, sh, alongX ? 0.07 : sw, wallUV),
-        rnd() > 0.45 ? sandstone() : sandstoneDark(),
-      );
-      st.position.set(
-        alongX ? along : inward * (halfDepth + 0.022),
-        yy,
-        alongX ? inward * (halfDepth + 0.022) : along,
-      );
-      st.castShadow = true;
-      st.receiveShadow = true;
-      g.add(st);
-    }
+  // scattered proud stones: the wall was built, not extruded
+  const n = Math.max(4, Math.floor(len / 1.6));
+  for (let i = 0; i < n; i++) {
+    const a = -len / 2 + (i + 0.5) * (len / n) + (rnd() - 0.5) * 0.5;
+    const yy = 0.8 + Math.floor(rnd() * Math.max(1, (o.h - 1.8) / 0.6)) * 0.6;
+    const sw = 0.26 + rnd() * 0.36;
+    const sh = 0.15 + rnd() * 0.1;
+    const p = facePoint(inner, a, yy, 0.026);
+    m.add(chamferGeo(sw, sh, 0.06, 0.014, wallUV), rnd() > 0.45 ? stone : darkStone, { x: p.x, y: p.y, z: p.z, ry: p.ry });
   }
-  g.position.set(o.x, 0, o.z);
+
+  m.finish(g, true, true);
+  g.position.set(0, 0, 0);
   return g;
 }
 
-/** brick compound building with windows, door, awning and rooftop parapet */
+/** recessed window: dark interior, dressed stone reveal, sill, lintel, shutters */
+function addWindowReveal(
+  m: Merger,
+  f: ReturnType<typeof faceOf>,
+  along: number,
+  y: number,
+  w: number,
+  h: number,
+  shutters: number,
+): THREE.Group {
+  const stone = plaster();
+  const trim = concrete();
+  // reveal (proud frame) + recessed panel
+  const back = facePoint(f, along, y, 0.02);
+  m.add(boxGeo(w, h, 0.06, 1.4), new THREE.MeshStandardMaterial({ color: 0x191510, roughness: 0.95 }), {
+    x: back.x, y: back.y, z: back.z, ry: back.ry,
+  });
+  for (const s of [-1, 1]) {
+    const side = facePoint(f, along + s * (w / 2 + 0.09), y, 0.07);
+    m.add(chamferGeo(0.18, h + 0.34, 0.16, 0.025, 1.2), stone, { x: side.x, y: side.y, z: side.z, ry: side.ry });
+  }
+  const head = facePoint(f, along, y + h / 2 + 0.2, 0.08);
+  m.add(chamferGeo(w + 0.42, 0.22, 0.18, 0.03, 1.2), stone, { x: head.x, y: head.y, z: head.z, ry: head.ry });
+  const sill = facePoint(f, along, y - h / 2 - 0.09, 0.13);
+  m.add(chamferGeo(w + 0.5, 0.12, 0.3, 0.03, 1.2), trim, { x: sill.x, y: sill.y, z: sill.z, ry: sill.ry });
+  // shutter leaves, folded open against the reveal
+  const win = makeWindow(w * 0.92, h * 0.92, shutters);
+  const wp = facePoint(f, along, y, 0.05);
+  win.position.set(wp.x, wp.y, wp.z);
+  win.rotation.y = wp.ry;
+  return win;
+}
+
+/**
+ * Brick compound building.
+ *
+ * Was a box with a door and two windows stuck on it. Now: battered plinth,
+ * dressed quoins on every corner, string course, a corniced parapet with
+ * merlons, recessed windows with reveals and shutters, an arched doorway with a
+ * keystone and steps, a downpipe with brackets, an external stair to the roof,
+ * and rooftop clutter (water tank, AC unit, dish, aerial).
+ */
 function buildBuilding(o: Box, rnd: () => number) {
   const g = new THREE.Group();
-  const body = new THREE.Mesh(boxGeo(o.w, o.h - 0.3, o.d, brickUV), brick());
-  body.position.y = (o.h - 0.3) / 2;
-  g.add(body);
+  const m = new Merger();
+  const bodyH = o.h - 0.34;
+  const faceName = innerFace(o);
+  const inner = faceOf(o, faceName);
+  const brickMat = brick();
+  const trim = concrete();
+  const trimDark = concreteDark();
+  const stone = plaster();
 
-  const plinth = new THREE.Mesh(boxGeo(o.w + 0.14, 0.45, o.d + 0.14, concUV), concreteDark());
-  plinth.position.y = 0.225;
-  g.add(plinth);
+  /* ---- mass ---- */
+  m.addBox(o.w, bodyH, o.d, brickMat, { x: o.x, y: bodyH / 2, z: o.z }, brickUV);
+  m.add(chamferGeo(o.w + 0.2, 0.42, o.d + 0.2, 0.05, concUV), trimDark, { x: o.x, y: 0.21, z: o.z });
+  m.add(chamferGeo(o.w + 0.12, 0.2, o.d + 0.12, 0.04, concUV), trim, { x: o.x, y: 0.5, z: o.z });
 
-  // roof: slab + parapet rim
-  const roof = new THREE.Mesh(boxGeo(o.w + 0.1, 0.3, o.d + 0.1, concUV), concrete());
-  roof.position.y = o.h - 0.15;
+  /* ---- corners: quoins on all four ---- */
+  for (const sx of [-1, 1]) {
+    for (const sz of [-1, 1]) {
+      const rows = Math.floor((bodyH - 0.5) / 0.62);
+      for (let i = 0; i < rows; i++) {
+        const long = i % 2 === 0;
+        const w = long ? 0.66 : 0.42;
+        const d = long ? 0.42 : 0.66;
+        m.add(chamferGeo(w, 0.56, d, 0.025, concUV), stone, {
+          x: o.x + sx * (o.w / 2 - w / 2 + 0.03),
+          y: 0.72 + i * 0.62,
+          z: o.z + sz * (o.d / 2 - d / 2 + 0.03),
+        });
+      }
+    }
+  }
+
+  /* ---- string course + cornice + parapet ---- */
+  for (const nm of ["px", "nx", "pz", "nz"] as const) {
+    const f = faceOf(o, nm);
+    addCornice(m, stone, f, 1.62, 0.14, 0.08);
+    addCornice(m, trim, f, o.h - 0.62, 0.24, 0.24);
+  }
+  const roof = new THREE.Mesh(chamferGeo(o.w + 0.2, 0.34, o.d + 0.2, 0.05, concUV), trim);
+  roof.position.set(o.x, o.h - 0.17, o.z);
   g.add(roof);
+  // parapet wall with coping and a few merlons
+  for (const nm of ["px", "nx", "pz", "nz"] as const) {
+    const f = faceOf(o, nm);
+    const p = facePoint(f, 0, o.h + 0.12, -0.14);
+    m.add(chamferGeo(f.len, 0.44, 0.24, 0.04, concUV), trim, { x: p.x, y: p.y, z: p.z, ry: p.ry });
+    const c = facePoint(f, 0, o.h + 0.38, -0.14);
+    m.add(chamferGeo(f.len + 0.1, 0.1, 0.32, 0.035, concUV), trimDark, { x: c.x, y: c.y, z: c.z, ry: c.ry });
+    if (nm === faceName) {
+      for (let i = -1; i <= 1; i++) addMerlon(m, brickMat, trimDark, f, i * (f.len / 3.2), o.h + 0.44, 0.72, 0.44);
+    }
+  }
+
+  /* ---- openings on the arena-facing wall ---- */
+  const span = inner.len;
+  const winA = addWindowReveal(m, inner, -span * 0.3, 3.05, 1.05, 1.45, 0x47624f);
+  winA.castShadow = true;
+  g.add(winA);
+  const winB = addWindowReveal(m, inner, span * 0.3, 3.05, 0.95, 1.3, 0x47624f);
+  winB.castShadow = true;
+  g.add(winB);
+  // small recessed window on a side face, for depth from other angles
+  const sideFace = faceName === "px" || faceName === "nx" ? "pz" : "px";
+  const side = faceOf(o, sideFace);
+  const winC = addWindowReveal(m, side, side.len * 0.14, 2.9, 0.85, 1.2, 0x47624f);
+  g.add(winC);
+
+  /* ---- arched doorway with keystone + steps ---- */
+  const doorAlong = 0;
+  const dw = 1.16, dh = 2.16;
+  // jambs and arch head
   for (const s of [-1, 1]) {
-    const rimX = new THREE.Mesh(boxGeo(o.w + 0.24, 0.34, 0.2, concUV), concrete());
-    rimX.position.set(0, o.h + 0.05, s * (o.d / 2 + 0.02));
-    g.add(rimX);
-    const rimZ = new THREE.Mesh(boxGeo(0.2, 0.34, o.d + 0.24, concUV), concrete());
-    rimZ.position.set(s * (o.w / 2 + 0.02), o.h + 0.05, 0);
-    g.add(rimZ);
+    const j = facePoint(inner, doorAlong + s * (dw / 2 + 0.14), dh / 2 + 0.1, 0.09);
+    m.add(chamferGeo(0.28, dh + 0.2, 0.22, 0.03, 1.2), stone, { x: j.x, y: j.y, z: j.z, ry: j.ry });
   }
-
-  // plaster repair patches on a couple of faces
-  for (let i = 0; i < 3; i++) {
-    const face = ["px", "nx", "pz", "nz"][Math.floor(rnd() * 4)];
-    const t = faceLocal(o, face, (rnd() - 0.5) * (o.w * 0.5), 1.4 + rnd() * (o.h - 2.4), 0.035);
-    const patch = new THREE.Mesh(new THREE.PlaneGeometry(1.2 + rnd() * 2, 0.8 + rnd() * 2), plaster());
-    patch.position.copy(t.pos);
-    patch.rotation.y = t.ry;
-    patch.receiveShadow = true;
-    g.add(patch);
+  const ringP = facePoint(inner, doorAlong, dh + 0.1, 0.1);
+  const ring = archRingGeo(dw / 2 + 0.14, 0.16, 0.2, 1.2);
+  m.add(ring, stone, { x: ringP.x, y: ringP.y, z: ringP.z, ry: ringP.ry });
+  const key = facePoint(inner, doorAlong, dh + dw / 2 + 0.3, 0.16);
+  m.add(chamferGeo(0.24, 0.42, 0.2, 0.03, 1.2), stone, { x: key.x, y: key.y, z: key.z, ry: key.ry });
+  // recessed dark doorway + timber door leaf, slightly ajar
+  const dark = facePoint(inner, doorAlong, dh / 2 + 0.08, 0.03);
+  m.add(boxGeo(dw, dh, 0.08, 1.2), new THREE.MeshStandardMaterial({ color: 0x17130e, roughness: 0.95 }), {
+    x: dark.x, y: dark.y, z: dark.z, ry: dark.ry,
+  });
+  const leaf = facePoint(inner, doorAlong, dh / 2 + 0.05, 0.1);
+  m.add(chamferGeo(dw * 0.94, dh * 0.96, 0.09, 0.02, 1.6), crateWoodDark(), {
+    x: leaf.x, y: leaf.y, z: leaf.z, ry: leaf.ry + 0.16,
+  });
+  // stone steps
+  for (let i = 0; i < 2; i++) {
+    const st = facePoint(inner, doorAlong, 0.09 + i * 0.18, 0.42 + i * 0.16);
+    m.add(chamferGeo(dw + 0.7 - i * 0.16, 0.18, 0.4, 0.03, 1.2), trimDark, { x: st.x, y: st.y, z: st.z, ry: st.ry });
   }
-
-  // one shuttered window on the arena-facing wall, clear of the doorway
-  const face = innerFace(o);
-  const span = face === "px" || face === "nx" ? o.d : o.w;
-  {
-    const t = faceLocal(o, face, -span * 0.27, 2.95, 0.05);
-    const win = makeWindow(1.05, 1.45, 0x47624f);
-    win.position.copy(t.pos);
-    win.rotation.y = t.ry;
-    g.add(win);
-  }
-  // side face window for depth
-  const sideFace = face === "px" || face === "nx" ? "pz" : "px";
-  const t2 = faceLocal(o, sideFace, 0, 3.1, 0.05);
-  const win2 = makeWindow(0.9, 1.3, 0x47624f);
-  win2.position.copy(t2.pos);
-  win2.rotation.y = t2.ry;
-  g.add(win2);
-
-  // doorway with awning on the face pointing at the arena
-  const doorT = faceLocal(o, face, span * 0.24, 1.15, 0.06);
-  const doorGroup = new THREE.Group();
-  const door = new THREE.Mesh(boxGeo(1.25, 2.3, 0.12, 1.2), concrete());
-  door.position.set(0, 0, 0);
-  const dark = new THREE.Mesh(new THREE.PlaneGeometry(1.05, 2.1), new THREE.MeshStandardMaterial({ color: 0x1a1611, roughness: 0.9 }));
-  dark.position.set(0, 0, 0.07);
-  const frameL = new THREE.Mesh(boxGeo(0.16, 2.5, 0.2, 1.2), plaster());
-  frameL.position.set(-0.7, 0.06, 0.02);
-  const frameR = frameL.clone();
-  frameR.position.x = 0.7;
-  const lintel = new THREE.Mesh(boxGeo(1.66, 0.18, 0.22, 1.2), plaster());
-  lintel.position.set(0, 1.3, 0.02);
-  doorGroup.add(door, dark, frameL, frameR, lintel);
-  doorGroup.position.copy(doorT.pos);
-  doorGroup.rotation.y = doorT.ry;
-  g.add(doorGroup);
+  const threshold = facePoint(inner, doorAlong, 0.03, 0.2);
+  m.add(chamferGeo(dw + 0.5, 0.06, 0.5, 0.02, 1.2), trim, { x: threshold.x, y: threshold.y, z: threshold.z, ry: threshold.ry });
 
   const awn = makeAwning(2.2, 1.1, 0xb8a887);
-  const awnT = faceLocal(o, face, span * 0.24, 2.72, 0.1);
-  awn.position.copy(awnT.pos);
+  const awnT = facePoint(inner, doorAlong, 3.15, 0.12);
+  awn.position.set(awnT.x, awnT.y, awnT.z);
   awn.rotation.y = awnT.ry;
   g.add(awn);
 
-  // brazier/lantern by the door
   const lamp = makeLantern();
   lamp.scale.setScalar(1.5);
-  const lampT = faceLocal(o, face, -span * 0.02, 3.05, 0.12);
-  lamp.position.copy(lampT.pos);
+  const lampT = facePoint(inner, doorAlong - 1.3, 3.0, 0.24);
+  lamp.position.set(lampT.x, lampT.y, lampT.z);
   lamp.rotation.y = lampT.ry;
   g.add(lamp);
 
-  g.position.set(o.x, 0, o.z);
+  /* ---- downpipe on a corner with brackets ---- */
+  const pipeFace = faceOf(o, sideFace);
+  const dpAlong = pipeFace.len / 2 - 0.3;
+  const dpBottom = facePoint(pipeFace, dpAlong, 0.2, 0.16);
+  const dpTop = facePoint(pipeFace, dpAlong, o.h - 0.2, 0.16);
+  m.add(tubePathGeo([
+    new THREE.Vector3(dpTop.x, dpTop.y, dpTop.z),
+    new THREE.Vector3(dpBottom.x, dpBottom.y + 0.6, dpBottom.z),
+    new THREE.Vector3(dpBottom.x, dpBottom.y, dpBottom.z),
+  ], 0.06), rustedMetal(), {});
+  for (let i = 0; i < 4; i++) {
+    const b = facePoint(pipeFace, dpAlong, 0.7 + i * ((o.h - 1.4) / 3), 0.1);
+    m.add(chamferGeo(0.14, 0.09, 0.14, 0.02, 2), paintedMetal(), { x: b.x, y: b.y, z: b.z, ry: b.ry });
+  }
+
+  /* ---- external stair climbing the side away from the arena ---- */
+  {
+    const stairFaceName = sideFace === "pz" ? "nx" : "pz";
+    const sf = faceOf(o, stairFaceName);
+    const steps = 14;
+    const tread = 0.32;
+    const rise = (o.h - 0.12) / steps;
+    const run = tread * steps;
+    // the flight sits against the wall, climbing along the face
+    const start = facePoint(sf, -sf.len / 2 + 0.4, 0, 0.62);
+    // local +X of the stair must point along the face tangent
+    const tangentX = sf.nz, tangentZ = -sf.nx;
+    const ry = Math.atan2(-tangentZ, tangentX);
+    addStairs(m, trim, trimDark, steps, tread, rise, 1.05, { x: start.x, y: 0, z: start.z, ry });
+    // parapet stringer beside the flight
+    const stringerAt = facePoint(sf, -sf.len / 2 + 0.4 + run / 2, o.h * 0.25, 0.62 + 0.62);
+    m.add(chamferGeo(run, o.h * 0.5, 0.22, 0.03, concUV), stone, {
+      x: stringerAt.x, y: stringerAt.y, z: stringerAt.z, ry: Math.atan2(tangentX, tangentZ),
+    });
+  }
+
+  /* ---- rooftop clutter ---- */
+  const rp = { x: o.x, y: o.h, z: o.z };
+  addTank(m, rustedMetal(), paintedMetal(), { x: rp.x + o.w * 0.22, y: rp.y, z: rp.z - o.d * 0.18 });
+  addACUnit(m, paintedMetal(), rustedMetal(), { x: rp.x - o.w * 0.2, y: rp.y + 0.75, z: rp.z + o.d * 0.2, ry: 0 });
+  m.add(chamferGeo(0.5, 0.5, 0.4, 0.03, 2), trim, { x: rp.x - o.w * 0.2, y: rp.y + 0.25, z: rp.z + o.d * 0.2 });
+  addDish(m, paintedMetal(), rustedMetal(), { x: rp.x + o.w * 0.1, y: rp.y + 1.1, z: rp.z + o.d * 0.24, ry: 0.4 });
+  // aerial mast
+  m.add(cylGeo(0.03, 0.04, 3.1, 6, 2), rustedMetal(), { x: rp.x - o.w * 0.05, y: rp.y + 1.55, z: rp.z - o.d * 0.3 });
+  for (let i = 0; i < 3; i++) {
+    m.add(boxGeo(0.7 - i * 0.16, 0.03, 0.03, 2), rustedMetal(), { x: rp.x - o.w * 0.05, y: rp.y + 2.5 + i * 0.24, z: rp.z - o.d * 0.3 });
+  }
+  // a couple of sacks and a crate left on the roof
+  const roofCrate = makeCrate(0.8, 0.7, 0.7, true);
+  roofCrate.position.set(o.x + o.w * 0.32, o.h + 0.02, o.z + o.d * 0.05);
+  roofCrate.rotation.y = 0.6;
+  g.add(roofCrate);
+
+  m.finish(g, true, true);
+  g.position.set(0, 0, 0);
+  // keep a little randomness so the two mirrored buildings are not clones
+  g.rotation.y = 0;
+  void rnd;
   return g;
 }
 
@@ -425,6 +583,240 @@ function addContactBatches(scene: THREE.Scene) {
   if (c) scene.add(c);
 }
 
+/* ================================================================== *
+ * image-based surface detail
+ *
+ * Posters, spray tags, hazard plates, wayfinding, crate stencils, hanging
+ * banners and climbing vines are RGBA PNG assets (src/assets/env) rather than
+ * geometry: they are what makes a wall look inhabited, and they cost two
+ * triangles each. All quads for one asset are merged into a single mesh.
+ * ================================================================== */
+
+const DECAL = {
+  posterA: () => envDecalMaterial("poster-a", { opacity: 0.97, rough: 0.92 }),
+  posterB: () => envDecalMaterial("poster-b", { opacity: 0.95, tint: 0xf2efe8, rough: 0.92 }),
+  graffitiA: () => envDecalMaterial("graffiti-a", { opacity: 0.92 }),
+  graffitiB: () => envDecalMaterial("graffiti-b", { opacity: 0.9 }),
+  hazard: () => envDecalMaterial("sign-hazard", { opacity: 0.96 }),
+  way: () => envDecalMaterial("sign-wayfinding", { opacity: 0.95 }),
+  stencil: () => envDecalMaterial("stencil-crate", { opacity: 0.9 }),
+  banner: () => envDecalMaterial("banner", { opacity: 0.98, rough: 1 }),
+  vine: () => envDecalMaterial("vine", { opacity: 0.95, rough: 1 }),
+  stripes: () => hazardStripeMaterial(2),
+};
+
+/** a quad on a face, `w` across the face and `h` up it */
+function wallQuad(
+  m: Merger,
+  mat: THREE.Material,
+  f: FaceFrame,
+  along: number,
+  y: number,
+  w: number,
+  h: number,
+  proud = 0.03,
+  tilt = 0,
+) {
+  const p = facePoint(f, along, y, proud);
+  const geo = new THREE.PlaneGeometry(w, h);
+  m.add(geo, mat, { x: p.x, y: p.y, z: p.z, ry: p.ry, rz: tilt });
+}
+
+function addEnvDecals(root: THREE.Group, rnd: () => number): void {
+  const m = new Merger();
+  const bayOf = (len: number) => ({ bays: Math.max(2, Math.round(len / 5.4)), bay: len / Math.max(2, Math.round(len / 5.4)) });
+
+  for (const o of BOXES) {
+    const boundary = o.kind === "wall" && o.h >= 6;
+    const lowWall = o.kind === "wall" && o.h < 6;
+    const faceName = innerFace(o);
+    const f = faceOf(o, faceName);
+    const { bays, bay } = bayOf(f.len);
+    const centre = (i: number) => -f.len / 2 + (i + 0.5) * bay;
+
+    if (boundary) {
+      // arcade bays carry the dressing: plates low, tags between arches, vines
+      wallQuad(m, DECAL.hazard(), f, centre(0), 1.62, 1.5, 0.75);
+      wallQuad(m, DECAL.posterA(), f, centre(1), 1.72, 1.15, 1.54, 0.035);
+      if (bays > 3) wallQuad(m, DECAL.posterB(), f, centre(bays - 2), 1.78, 1.06, 1.42, 0.035);
+      wallQuad(m, DECAL.graffitiA(), f, centre(2), 1.25, 2.1, 1.05, 0.03);
+      if (rnd() > 0.4) wallQuad(m, DECAL.graffitiB(), f, centre(bays - 1), 1.14, 1.8, 0.9, 0.03, -0.02);
+      if (rnd() > 0.5) wallQuad(m, DECAL.way(), f, centre(3) + 1.2, 2.05, 1.25, 0.62, 0.035);
+      // climbing vines at the foot of the wall
+      for (let i = 0; i < 3; i++) {
+        if (rnd() > 0.62) continue;
+        const a = centre(Math.floor(rnd() * bays)) + (rnd() - 0.5) * bay * 0.7;
+        wallQuad(m, DECAL.vine(), f, a, 1.5 + rnd() * 0.5, 1.15 + rnd() * 0.8, 2.6 + rnd() * 1.1, 0.045);
+      }
+    } else if (lowWall) {
+      wallQuad(m, DECAL.posterA(), f, -f.len * 0.22, 1.55, 0.8, 1.06, 0.035);
+      wallQuad(m, DECAL.graffitiA(), f, f.len * 0.2, 1.2, 1.9, 0.95, 0.03);
+      if (rnd() > 0.5) wallQuad(m, DECAL.hazard(), f, f.len * 0.36, 1.35, 1.1, 0.55, 0.035);
+    } else if (o.kind === "building") {
+      const span = f.len;
+      wallQuad(m, DECAL.posterA(), f, -span * 0.34, 2.1, 0.86, 1.15, 0.04);
+      wallQuad(m, DECAL.way(), f, span * 0.34, 2.6, 1.3, 0.65, 0.04);
+      wallQuad(m, DECAL.hazard(), f, span * 0.12, 2.62, 1.15, 0.58, 0.04);
+      // hanging banner from a pole above the door
+      const bp = facePoint(f, -span * 0.06, 3.05, 0.5);
+      const banner = new THREE.PlaneGeometry(0.86, 1.75);
+      m.add(banner, DECAL.banner(), { x: bp.x, y: bp.y, z: bp.z, ry: bp.ry + Math.PI / 2 });
+      const rod = facePoint(f, -span * 0.06, 3.95, 0.5);
+      m.add(boxGeo(0.05, 0.05, 1.2, 2), rustedMetal(), { x: rod.x, y: rod.y, z: rod.z, ry: rod.ry + Math.PI / 2 });
+      // side face: tag at knee height + a vine up the corner
+      const sideName = faceName === "px" || faceName === "nx" ? "pz" : "px";
+      const fs = faceOf(o, sideName);
+      wallQuad(m, DECAL.graffitiB(), fs, fs.len * 0.12, 1.15, 1.7, 0.85, 0.03);
+      wallQuad(m, DECAL.vine(), fs, -fs.len * 0.36, 1.6, 1.3, 3.0, 0.045);
+    } else if (o.kind === "crate" && o.w <= 3.2 && o.h < 1.4) {
+      // stencilled supply crates: one mark per side, sitting on the timber
+      const size = Math.min(0.62, Math.min(o.w, o.h) * 0.55);
+      for (const nm of ["px", "nx", "pz", "nz"] as const) {
+        const fc = faceOf(o, nm);
+        wallQuad(m, DECAL.stencil(), fc, 0, o.h * 0.5, size, size, 0.03);
+      }
+      if (rnd() > 0.5) {
+        const top = new THREE.PlaneGeometry(size, size);
+        top.rotateX(-Math.PI / 2);
+        m.add(top, DECAL.stencil(), { x: o.x + (rnd() - 0.5) * o.w * 0.3, y: o.h + 0.012, z: o.z + (rnd() - 0.5) * o.d * 0.3, ry: rnd() * 6 });
+      }
+    } else if (o.kind === "barrier") {
+      // painted hazard band down the arena-facing side
+      const band = faceOf(o, faceName);
+      wallQuad(m, DECAL.stripes(), band, 0, o.h * 0.55, o.w * 0.92, 0.28, 0.035);
+    }
+  }
+
+  m.finish(root, false, true);
+}
+
+/* ================================================================== *
+ * ground detail: paving, kerbs, drifts, puddles, ruts
+ * ================================================================== */
+
+function addGroundDetail(root: THREE.Group, rnd: () => number): void {
+  const m = new Merger();
+  // warm, dust-blown stone rather than a grey car park
+  const paving = tinted(concrete(), "pavingWarmA", 0xd9ccb2);
+  const kerbMat = concreteDark();
+  const sand = groundSand();
+
+  // a worn paved apron around the centre of the arena, with slabs missing
+  const step = 0.98;
+  const pavingWorn = concreteDark();
+  const pavingWarm = tinted(concrete(), "pavingWarm", 0xd9cdb4);
+  for (let gx = -10; gx <= 10; gx++) {
+    for (let gz = -10; gz <= 10; gz++) {
+      const x = gx * step;
+      const z = gz * step;
+      const r = Math.hypot(x, z);
+      if (r > 9.4) continue;
+      if (blocked(x, z, -0.3)) continue;              // under a crate: skip
+      if (rnd() < 0.11) continue;                     // missing slab, sand below
+      const y = 0.032 + (rnd() - 0.5) * 0.014;
+      const pick = rnd();
+      const mat = pick > 0.78
+        ? pavingWorn
+        : pick > 0.62
+          ? pavingWarm
+          : paving;
+      m.add(chamferGeo(step * 0.9, 0.07, step * 0.9, 0.016, 1.4), mat, {
+        x: x + (rnd() - 0.5) * 0.04, y, z: z + (rnd() - 0.5) * 0.04,
+        ry: (rnd() - 0.5) * 0.03,
+      });
+    }
+  }
+  // kerb ring bounding the apron
+  for (let i = 0; i < 46; i++) {
+    const a = (i / 46) * Math.PI * 2;
+    const x = Math.cos(a) * 9.9;
+    const z = Math.sin(a) * 9.9;
+    if (blocked(x, z, -0.2)) continue;
+    m.add(chamferGeo(1.34, 0.16, 0.34, 0.03, 1.1), kerbMat, { x, y: 0.08, z, ry: -a + Math.PI / 2 });
+  }
+
+  // wind-blown sand drifts banking up against the walls and buildings
+  for (const o of BOXES) {
+    if (o.kind === "crate") continue;
+    const f = faceOf(o, innerFace(o));
+    const n = Math.max(2, Math.round(f.len / 3.4));
+    for (let i = 0; i < n; i++) {
+      if (rnd() > 0.78) continue;
+      const a = -f.len / 2 + (i + 0.5) * (f.len / n) + (rnd() - 0.5) * 0.9;
+      const p = facePoint(f, a, 0, 0.45 + rnd() * 0.5);
+      const rad = 0.9 + rnd() * 1.3;
+      m.add(driftGeo(rad, 0.1 + rnd() * 0.16, i + Math.round(p.x * 7)), sand, { x: p.x, y: -0.02, z: p.z, ry: rnd() * 6 });
+    }
+  }
+  // low drifts out in the open, where the wind funnels between cover
+  for (let i = 0; i < 14; i++) {
+    const x = (rnd() - 0.5) * HALF * 1.7;
+    const z = (rnd() - 0.5) * HALF * 1.7;
+    if (blocked(x, z, 0.6)) continue;
+    const rad = 1.2 + rnd() * 1.8;
+    m.add(driftGeo(rad, 0.05 + rnd() * 0.07, i + 40), sand, { x, y: -0.03, z, ry: rnd() * 6 });
+  }
+
+  m.finish(root, false, true);
+
+  /* ---- puddles: dark, almost mirror-smooth discs in the hollows ---- */
+  const water = new THREE.MeshStandardMaterial({
+    color: 0x2d3128, roughness: 0.06, metalness: 0.35, transparent: true, opacity: 0.82,
+    polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2,
+  });
+  const puddles = new Merger();
+  const spots: [number, number][] = [[6.4, -4.2], [-7.8, 3.6], [-3.2, -8.4], [8.6, 7.1], [1.4, 11.2]];
+  for (const [x, z] of spots) {
+    const r = 0.7 + rnd() * 1.1;
+    const geo = new THREE.CircleGeometry(r, 18);
+    geo.rotateX(-Math.PI / 2);
+    puddles.add(geo, water, { x, y: 0.026, z, sx: 1.35, sz: 0.8, ry: rnd() * 3 });
+  }
+  puddles.finish(root, false, false);
+}
+
+/* ================================================================== *
+ * overhead services: cables strung between the buildings and the wall
+ * ================================================================== */
+
+function addCables(root: THREE.Group, rnd: () => number): void {
+  const m = new Merger();
+  const wire = rustedMetal();
+  const anchors: THREE.Vector3[] = [];
+  for (const o of BOXES) {
+    if (o.kind === "building") {
+      anchors.push(new THREE.Vector3(o.x, o.h + 0.9, o.z));
+      anchors.push(new THREE.Vector3(o.x + o.w * 0.3, o.h + 0.4, o.z - o.d * 0.3));
+    } else if (o.kind === "wall" && o.h >= 6) {
+      anchors.push(new THREE.Vector3(o.x, o.h - 0.4, o.z));
+    }
+  }
+  let made = 0;
+  for (let i = 0; i < anchors.length && made < 10; i++) {
+    for (let j = i + 1; j < anchors.length && made < 10; j++) {
+      const a = anchors[i];
+      const b = anchors[j];
+      const d = a.distanceTo(b);
+      if (d < 12 || d > 42) continue;
+      if (rnd() > 0.5) continue;
+      const sag = 0.5 + d * 0.045;
+      m.add(cableSagGeo(a, b, sag, 0.022), wire, {});
+      // a second, slack line alongside — cables are never run singly
+      m.add(cableSagGeo(a.clone().add(new THREE.Vector3(0, -0.22, 0)), b.clone().add(new THREE.Vector3(0, -0.22, 0)), sag + 0.25, 0.016), wire, {});
+      // insulation discs near the anchors
+      for (const [p, q] of [[a, b], [b, a]] as [THREE.Vector3, THREE.Vector3][]) {
+        const dir = q.clone().sub(p).normalize();
+        for (let k = 1; k <= 2; k++) {
+          const at = p.clone().addScaledVector(dir, k * 0.55);
+          m.add(chamferGeo(0.06, 0.12, 0.06, 0.02, 2), paintedMetal(), { x: at.x, y: at.y - 0.06, z: at.z });
+        }
+      }
+      made++;
+    }
+  }
+  m.finish(root, true, false);
+}
+
 export function buildMap(scene: THREE.Scene, quality: Quality = "high"): MapEnv {
   const low = quality === "low";
   const rnd = mulberry32(20251227);
@@ -447,6 +839,7 @@ export function buildMap(scene: THREE.Scene, quality: Quality = "high"): MapEnv 
   outer.receiveShadow = false;
   scene.add(outer);
   scenery.add(distantScenery(135));
+  scenery.add(distantTown(50));
 
   /* ---------------- collidable geometry ---------------- */
   for (const o of BOXES) {
@@ -456,6 +849,13 @@ export function buildMap(scene: THREE.Scene, quality: Quality = "high"): MapEnv 
     else statics.add(buildCrate(o, rnd));
   }
   addContactBatches(scene);
+
+  /* ---------------- surface detail: paving, drifts, pooled water ------------- */
+  addGroundDetail(statics, rnd);
+  /* ---------------- image decals: posters, plates, tags, vines --------------- */
+  addEnvDecals(statics, rnd);
+  /* ---------------- overhead cables between structures ---------------------- */
+  addCables(statics, rnd);
 
   /* ---------------- palms ---------------- */
   statics.add(

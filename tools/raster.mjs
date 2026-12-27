@@ -255,10 +255,10 @@ export function drawPass(surf, viewport, roots, cam, opts = {}) {
       const mesh = node;
       if (!mesh.isMesh || !mesh.visible) return;
       if (mesh.userData.skipPreview) return;
-      // decals, sprites and glass are alpha-blended in the engine; there is no
-      // blending here, so drawing them would paste opaque black quads
+      // alpha-blended decals and glass have no cheap equivalent here, but
+      // alpha-*tested* art (posters, foliage, stencils) must still be drawn
       const mm = Array.isArray(mesh.material) ? mesh.material[0] : mesh.material;
-      if (mm && mm.transparent) return;
+      if (mm && mm.transparent && !(mm.alphaTest > 0)) return;
       const geo = mesh.geometry;
       const pos = geo.attributes.position;
       if (!pos) return;

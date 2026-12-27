@@ -154,6 +154,15 @@ export class Merger {
     const m = new THREE.Matrix4();
     applyXf(m, xf);
     const g = geo.clone().applyMatrix4(m);
+    // mergeGeometries() refuses to mix indexed and non-indexed inputs, and the
+    // architectural builders emit both (ExtrudeGeometry is non-indexed). Give
+    // every part a trivial index so a merged mesh can take either.
+    if (!g.index) {
+      const n = g.attributes.position.count;
+      const idx = new (n > 65535 ? Uint32Array : Uint16Array)(n);
+      for (let i = 0; i < n; i++) idx[i] = i;
+      g.setIndex(new THREE.BufferAttribute(idx, 1));
+    }
     let list = this.parts.get(mat);
     if (!list) {
       list = [];

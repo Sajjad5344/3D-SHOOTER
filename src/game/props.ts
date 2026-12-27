@@ -10,7 +10,7 @@
 import * as THREE from "three";
 import { wind } from "./anim";
 import { mergeGeometries } from "three/addons/utils/BufferGeometryUtils.js";
-import { Merger, boxGeo, planeGeo } from "./geo";
+import { Merger, boxGeo, chamferGeo, cylGeo, planeGeo } from "./geo";
 import {
   brass, burlap, cloth, concrete, contactShadowMaterial, crateWood, crateWoodDark, decalMaterial,
   frond as frondMat, glass, glow, grass as grassMat, gunmetal, paintedMetal, palmBark, plaster,
@@ -766,3 +766,171 @@ export function distantScenery(radius = 130) {
   return group;
 }
 
+
+/* ================================================================== *
+ * distant town — the skyline beyond the arena walls
+ * ================================================================== */
+
+/**
+ * Beyond the boundary wall the world used to stop at dunes. This adds a hazy
+ * low-rise town: flat-roofed blocks with parapets and stair bulkheads, a couple
+ * of domes and a minaret, water tanks, a radio mast and some ruined shells.
+ * Everything is unlit-by-shadow-casting and fogged by the scene fog, so it
+ * reads as depth rather than as more level geometry.
+ */
+export function distantTown(radius = 58) {
+  const group = new THREE.Group();
+  const rnd = mulberry32(9001);
+  const plasterA = new THREE.MeshStandardMaterial({ color: 0xc9b291, roughness: 1, metalness: 0 });
+  const plasterB = new THREE.MeshStandardMaterial({ color: 0xb9a184, roughness: 1, metalness: 0 });
+  const plasterC = new THREE.MeshStandardMaterial({ color: 0xd3bf9d, roughness: 1, metalness: 0 });
+  const shadeMat = new THREE.MeshStandardMaterial({ color: 0x6d6152, roughness: 1, metalness: 0, flatShading: true });
+  const domeMat = new THREE.MeshStandardMaterial({ color: 0x8d8a76, roughness: 0.9, metalness: 0.05, flatShading: true });
+  const mats = [plasterA, plasterB, plasterC];
+
+  const block = (x: number, z: number, w: number, d: number, h: number, mat: THREE.Material, ry: number) => {
+    const g = new THREE.Group();
+    const body = new THREE.Mesh(chamferGeo(w, h, d, 0.06, 0.4), mat);
+    body.position.y = h / 2;
+    g.add(body);
+    // parapet
+    const rim = new THREE.Mesh(chamferGeo(w + 0.24, 0.34, d + 0.24, 0.05, 0.4), shadeMat);
+    rim.position.y = h + 0.1;
+    g.add(rim);
+    // roof bulkhead / stair hut
+    if (rnd() > 0.45) {
+      const hut = new THREE.Mesh(chamferGeo(w * 0.32, 1.1, d * 0.32, 0.05, 0.5), mat);
+      hut.position.set((rnd() - 0.5) * w * 0.4, h + 0.5, (rnd() - 0.5) * d * 0.4);
+      g.add(hut);
+    }
+    // rooftop water tank
+    if (rnd() > 0.55) {
+      const tank = new THREE.Mesh(cylGeo(0.55, 0.55, 1.1, 10, 0.6), shadeMat);
+      tank.position.set((rnd() - 0.5) * w * 0.5, h + 0.9, (rnd() - 0.5) * d * 0.5);
+      g.add(tank);
+    }
+    // awning-ish ledge over the ground floor
+    if (rnd() > 0.5) {
+      const ledge = new THREE.Mesh(chamferGeo(w * 0.8, 0.14, d + 0.6, 0.04, 0.5), shadeMat);
+      ledge.position.set(0, 2.4, 0);
+      g.add(ledge);
+    }
+    g.position.set(x, 0, z);
+    g.rotation.y = ry;
+    return g;
+  };
+
+  for (let i = 0; i < 36; i++) {
+    const a = (i / 36) * Math.PI * 2 + (rnd() - 0.5) * 0.12;
+    const r = radius + rnd() * 30;
+    const w = 5 + rnd() * 9;
+    const d = 4 + rnd() * 8;
+    // never let a block reach the arena wall: keep the whole footprint clear
+    if (r - Math.max(w, d) * 0.75 < radius * 0.72) continue;
+    const x = Math.cos(a) * r;
+    const z = Math.sin(a) * r;
+    const h = 3.6 + rnd() * 9;
+    group.add(block(x, z, w, d, h, mats[i % mats.length], rnd() * Math.PI));
+  }
+
+  // a minaret with a dome, the landmark that gives the skyline a centre
+  {
+    const a = 0.9;
+    const r = radius + 22;
+    const x = Math.cos(a) * r;
+    const z = Math.sin(a) * r;
+    const base = new THREE.Mesh(cylGeo(2.6, 3.1, 9, 10, 0.4), plasterC);
+    base.position.set(x, 4.5, z);
+    group.add(base);
+    const shaft = new THREE.Mesh(cylGeo(1.7, 2.1, 12, 10, 0.4), plasterA);
+    shaft.position.set(x, 15, z);
+    group.add(shaft);
+    const gallery = new THREE.Mesh(cylGeo(2.5, 2.5, 0.7, 12, 0.5), domeMat);
+    gallery.position.set(x, 21.2, z);
+    group.add(gallery);
+    const top = new THREE.Mesh(cylGeo(1.1, 1.5, 3.2, 10, 0.5), plasterA);
+    top.position.set(x, 23.2, z);
+    group.add(top);
+    const cap = new THREE.Mesh(new THREE.ConeGeometry(1.5, 3.4, 10), domeMat);
+    cap.position.set(x, 26.5, z);
+    group.add(cap);
+  }
+  // two domed halls
+  for (const [a, r, s] of [[2.6, radius + 30, 1.0], [4.4, radius + 26, 0.75]] as [number, number, number][]) {
+    const x = Math.cos(a) * r;
+    const z = Math.sin(a) * r;
+    const hall = new THREE.Mesh(chamferGeo(14 * s, 6 * s, 12 * s, 0.08, 0.3), plasterB);
+    hall.position.set(x, 3 * s, z);
+    group.add(hall);
+    const dome = new THREE.Mesh(new THREE.SphereGeometry(6.2 * s, 14, 8, 0, Math.PI * 2, 0, Math.PI / 2), domeMat);
+    dome.position.set(x, 6 * s, z);
+    group.add(dome);
+  }
+  // radio mast on the far side
+  {
+    const x = Math.cos(5.4) * (radius + 18);
+    const z = Math.sin(5.4) * (radius + 18);
+    const mast = new THREE.Mesh(cylGeo(0.16, 0.4, 22, 6, 0.4), shadeMat);
+    mast.position.set(x, 11, z);
+    group.add(mast);
+    for (let i = 0; i < 4; i++) {
+      const arm = new THREE.Mesh(boxGeo(3.2 - i * 0.5, 0.12, 0.12, 1), shadeMat);
+      arm.position.set(x, 12 + i * 2.4, z);
+      group.add(arm);
+    }
+  }
+  // ruined shells closer in, poking above the wall line
+  for (let i = 0; i < 7; i++) {
+    const a = (i / 7) * Math.PI * 2 + 0.55;
+    const r = radius * 0.98 + rnd() * 10;
+    const x = Math.cos(a) * r;
+    const z = Math.sin(a) * r;
+    const w = 4 + rnd() * 5;
+    const h = 4.4 + rnd() * 2.6;
+    const shell = new THREE.Mesh(chamferGeo(w, h, w * 0.8, 0.05, 0.5), i % 2 ? plasterB : plasterA);
+    shell.position.set(x, h / 2, z);
+    shell.rotation.y = rnd() * Math.PI;
+    group.add(shell);
+    // broken upper floor: a short wall on one corner
+    const stub = new THREE.Mesh(chamferGeo(w * 0.5, 1.4, 0.3, 0.04, 0.5), shadeMat);
+    stub.position.set(x, h + 0.7, z);
+    stub.rotation.y = shell.rotation.y;
+    group.add(stub);
+  }
+
+  group.traverse((o) => {
+    o.castShadow = false;
+    o.receiveShadow = false;
+  });
+  return group;
+}
+
+/* ================================================================== *
+ * wind-blown sand drift
+ * ================================================================== */
+
+const driftCache = new Map<string, THREE.BufferGeometry>();
+
+/**
+ * Sand banked against a wall: a dome whose rim is pushed outward by noise, so it
+ * feathers into the ground instead of reading as a smooth pale blob.
+ */
+export function driftGeo(radius: number, height: number, seed = 1): THREE.BufferGeometry {
+  const key = `${radius.toFixed(2)}|${height.toFixed(2)}|${seed}`;
+  const hit = driftCache.get(key);
+  if (hit) return hit;
+  const geo = new THREE.SphereGeometry(radius, 14, 6, 0, Math.PI * 2, 0, Math.PI / 2);
+  const pos = geo.attributes.position as THREE.BufferAttribute;
+  const rnd = mulberry32(seed * 7919 + 13);
+  for (let i = 0; i < pos.count; i++) {
+    const x = pos.getX(i), y = pos.getY(i), z = pos.getZ(i);
+    const d = Math.hypot(x, z) / radius;
+    // feather the rim, rumple the surface
+    const rim = Math.max(0, 1 - d * d);
+    const n = 0.82 + rnd() * 0.36;
+    pos.setXYZ(i, x * n, y * height * (0.55 + 0.45 * rim) * (0.7 + rnd() * 0.6), z * n);
+  }
+  geo.computeVertexNormals();
+  if (driftCache.size < 80) driftCache.set(key, geo);
+  return geo;
+}
