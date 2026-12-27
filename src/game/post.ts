@@ -624,6 +624,7 @@ export class Post {
   private focus = 30;
   private prevViewProj = new THREE.Matrix4();
   private prevCamPos = new THREE.Vector3();
+  private prevQuat = new THREE.Quaternion();
   private hasPrev = false;
   private elapsed = 0;
 
@@ -1048,6 +1049,11 @@ export class Post {
       // a respawn or a scene cut teleports the camera: skip that frame's
       // reprojection instead of smearing the whole screen
       const jumped = this.hasPrev && this.prevCamPos.distanceToSquared(this.camera.position) > 6.25;
+      // ...and a still camera produces no blur at all, so the whole pass is
+      // skipped: standing still and holding an angle costs one pass less
+      const rotDelta = 1 - Math.abs(this.prevQuat.dot(this.camera.quaternion));
+      const moved = this.hasPrev && !jumped && (rotDelta > 1e-7 || this.prevCamPos.distanceToSquared(this.camera.position) > 1e-6);
+      this.motionBlurPass.enabled = this.fx.motionBlur > 0.001 && this.quality !== "low" && moved;
       const prev = this.hasPrev && !jumped
         ? this.prevViewProj
         : PREV_TMP.copy(this.camera.projectionMatrix).multiply(this.camera.matrixWorldInverse);
@@ -1085,6 +1091,7 @@ export class Post {
       PREV_TMP.copy(this.camera.projectionMatrix).multiply(this.camera.matrixWorldInverse);
       this.prevViewProj.copy(PREV_TMP);
       this.prevCamPos.copy(this.camera.position);
+      this.prevQuat.copy(this.camera.quaternion);
       this.hasPrev = true;
       this.elapsed += dt;
       return true;

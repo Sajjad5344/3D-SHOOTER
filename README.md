@@ -55,6 +55,29 @@ the support hand follow the reload timings.
 Firing also spawns a brass casing with a small ballistic sim (pooled, bounces off
 the floor), a randomised muzzle flash sprite and a world light pulse.
 
+### Aiming down sights — every weapon
+Aiming is a real state, not a zoom toggle. `WeaponDef` carries three fields per
+weapon — `adsFov`, `adsTime` and `adsMove` — so a Glock snaps up in 0.18 s into
+a 70° lens while the AWP heaves into place over 0.42 s at 16° and slows the
+player to 55 % speed.
+
+* **Time-based, eased transition.** The aim key fills `adsT` at `1 / adsTime`
+  per second and the pose, the FOV, the sensitivity, the spread, the movement
+  speed and the depth-of-field aperture all read the *same* eased value, so
+  nothing pops.
+* **Sights that line up.** Each weapon model declares a `sight` marker (the rear
+  sight / optic centre in model space). `setViewModel()` solves the view-model
+  offset that places that exact point on the camera axis at a class-specific
+  standoff, so iron sights, the AUG's integrated optic and the sniper scopes all
+  sit dead centre — verified numerically for all 15 weapons in `.check/ads.mjs`.
+* **Interactions.** Firing keeps the sights up (the kick is applied on top),
+  reloading and weapon switches drop them for their duration, and the knife
+  keeps the aim button as a heavy slash. Bolt-action snipers now get a hard kick
+  instead of losing the scope, which no longer exists as a separate state.
+* **HUD.** The crosshair fades out with the sight raise and the sniper scope
+  fades in over the same curve; mouse sensitivity divides by the live lens FOV
+  so the same mouse travel always turns the same amount of the visible world.
+
 ### Camera
 Subtle head bob (vertical at twice the stride rate, lateral once), a roll that
 leans into strafes, a damped landing dip scaled by fall speed, aim-in FOV
@@ -70,6 +93,26 @@ direction and gusts, and the lantern glass flickers with per-lantern phases.
 
 Cost: characters went from 9 to 19 draw calls each for a fully articulated
 rig, and the world stayed at ~51 static meshes thanks to the merged batching.
+
+### Bevels — why nothing reads as a box any more
+`Merger.addBox()` routes every box whose smallest side is at least 6 cm through
+`chamferGeo()`: a **beveled box** built as the convex hull of 24 inset corner
+points, which cuts all 12 edges at 45° and all 8 corners to triangles. 26 faces
+and 44 indexed triangles against 12 for a plain box, and the outer dimensions
+are preserved *exactly* (the rounding is inset), so collision boxes, shadows and
+the level layout are untouched.
+
+That single rule is what removes the "primitive" look: real objects never have a
+mathematically sharp 90° edge, and the bevel catches a specular highlight along
+every silhouette. It applies automatically to walls, crates, barriers, vehicles,
+props, weapon receivers, gloves and soldier bodies. Thin details — sights,
+rails, straps, decals — stay sharp because they are under the threshold.
+
+Extra geometry detail is merged into the same batches, so it costs triangles and
+no draw calls: recessed stone courses and proud blocks along every wall face,
+individual plank decks with joists instead of one giant crate, modelled
+first-person gloves (rounded palm, four fingers with two phalanges each, a
+thumb) rebuilt from a `Merger` so a detailed hand is still two draw calls.
 
 ---
 
@@ -376,9 +419,28 @@ match never hitches on first draw.
 Visual detail is nearly free in draw calls: `Merger` (`geo.ts`) collapses each
 model to one mesh per material, and `mergeStatic` collapses the entire
 battlefield — walls, buildings, crates, props, rubble — into ~40 meshes plus a
-handful of instanced scatters. The whole level renders in about **53.5k triangles
-and ~66 draw calls**, and every tiling surface scales its UVs to its real size,
-so nothing stretches.
+handful of instanced scatters. After the bevel and detail pass the whole level
+renders in about **67k triangles, still ~66 draw calls and 51 materials**, and
+every tiling surface scales its UVs to its real size, so nothing stretches.
+
+Measured work that was removed rather than traded away:
+
+* **Repeated prop hulls are cached.** `chamferGeo` memoises by dimensions, so
+  the map build went from 966 ms back to ~780 ms while adding the bevels.
+* **Weapon models are built once and cloned.** `makeWeapon` keeps a prototype
+  per weapon; every later request clones it, sharing geometry and materials
+  (bots re-arming, the player buying, respawns).
+* **`stats()` is memoised.** It was allocating a fresh 20-field object several
+  times per frame (movement, spread, recoil, HUD, view pose).
+* **The motion-blur pass is skipped when the camera is still** — standing on an
+  angle no longer pays for a full-resolution gather.
+* **The muzzle flash lasts a fixed 45 ms** instead of exactly one frame, so it
+  reads the same at 30 fps as at 144 fps (a correctness fix that also removes
+  the per-frame flash pop).
+* **Spark bursts are pooled** — an explosion used to allocate 34 meshes and a
+  material; it is now one additive `Points` draw call.
+* **Character part geometry is shared per team**, and the bots' animation runs
+  off pure damped springs with no per-frame allocation.
 
 A `low` quality preset drops the IBL, shadows, denser scatters and shadow
 resolution; `ultra` raises shadow map size, pixel ratio and IBL intensity.

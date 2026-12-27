@@ -11,6 +11,7 @@ import {
   BOXES, SPAWNS, SHOP_ZONES, ENEMY_SPAWNS, HALF,
 } from "./map";
 import { makeSoldier, makeWeapon, HIP_Y, LEG_Y, type SoldierParts } from "./models";
+import { Merger } from "./geo";
 import { makeGrenade } from "./props";
 import { setupSky, makeSkyDome, SUN_DIR, type SkyDome, type SkyEnv } from "./sky";
 import { Atmosphere } from "./atmosphere";
@@ -23,7 +24,7 @@ import type { Msg, Net } from "./net";
 import { Post } from "./post";
 import {
   clamp01, damp, dampAngle, shortAngle, smoothstep, lerp as mixv, Spring,
-  soldierPose, viewPose, updateWind, wind,
+  soldierPose, viewPose, updateWind, wind, advanceAds, type ViewAim,
 } from "./anim";
 
 export type Mode = "survival" | "dm";
@@ -92,6 +93,8 @@ export interface Hud {
   grenades: number; current: Slot; slots: Record<Slot, string | null>;
   owned: string[]; levels: Record<string, number>; ammo: Record<string, { mag: number; reserve: number }>;
   reloading: number; alive: boolean; respawnIn: number; scoped: boolean; zoomed: boolean;
+  /** 0..1 sight raise, used by the HUD to fade the crosshair out */
+  ads: number;
   phase: string; wave: number; restLeft: number; enemiesLeft: number; kills: number;
   scores: number[]; wins: number[]; round: number; timeLeft: number; winner: number; team: number;
   options: DmOptions; canShop: boolean;
@@ -169,7 +172,11 @@ export class Game {
   private prevSlot: Slot = 3;
   private cooldown = 0;
   private reloading = 0;
-  private zoomed = false;
+  /** raw ADS progress (linear in time) and its eased companion */
+  private adsT = 0;
+  /** set when a reload or a death forces the sights down; cleared on release */
+  private adsSuppressed = false;
+  private adsPose: ViewAim = { x: 0, y: -0.1, z: -0.36, rx: 0, ry: 0, rz: 0 };
   private swing = 0;
   private bob = 0;
   private stepAcc = 0;
@@ -224,6 +231,8 @@ export class Game {
   private shake = 0;
   /** decaying muzzle flash feedback for the bloom / grade lift */
   private flashFx = 0;
+  /** remaining muzzle flash time (s) — a fixed duration, not one frame */
+  private flashT = 0;
   private focusDist = 30;
   private focusTick = 0;
   private envUpdate: ((dt: number) => void) | null = null;
@@ -491,7 +500,9 @@ export class Game {
       this.velY = 0;
       this.vel.set(0, 0);
       this.reloading = 0;
-      this.zoomed = false;
+      this.adsT = 0;
+      this.adsAmt = 0;
+      this.adsSuppressed = true;
       const pistol = this.slots[2]!;
       const am = this.ammo[pistol];
       if (am && am.mag + am.reserve === 0) am.mag = stats(pistol, this.level(pistol)).mag;
@@ -592,7 +603,10 @@ export class Game {
     };
     on(window, "resize", this.resize);
     on(window, "keydown", (e: KeyboardEvent) => {
-      if (this.overlay === "none" && !e.metaKey) e.preventDefault();
+      // keep the game's own keys from scrolling/activating browser UI, but let
+      // function keys, tab and devtools through: a game must never trap the tab
+      const sys = /^F\d{1,2}$/.test(e.key) || e.key === "Tab" || e.metaKey || e.ctrlKey || e.altKey;
+      if (this.overlay === "none" && !sys) e.preventDefault();
       if (e.repeat) return;
       if (e.code === "Escape") {
         if (this.overlay === "shop") this.closeShop();
@@ -617,8 +631,9 @@ export class Game {
     on(window, "mousemove", (e: MouseEvent) => {
       if (this.overlay !== "none" || !this.me.alive) return;
       if (!this.fallback && document.pointerLockElement !== this.renderer.domElement) return;
-      const zoom = this.zoomed ? this.camera.fov / this.settings.fov : 1;
-      const k = 0.0022 * this.settings.sensitivity * zoom;
+      // sensitivity follows the live lens: aiming (and sprinting) zooms, so the
+      // same mouse travel turns the same amount of the visible world
+      const k = 0.0022 * this.settings.sensitivity * (this.camera.fov / this.settings.fov);
       this.mouseDX += clamp(e.movementX, -300, 300);
       this.mouseDY += clamp(e.movementY, -300, 300);
       this.yaw -= clamp(e.movementX, -300, 300) * k;
@@ -732,7 +747,7 @@ export class Game {
     this.prevSlot = this.current;
     this.current = slot;
     this.reloading = 0;
-    this.zoomed = false;
+    this.adsSuppressed = true;
     this.cooldown = 0.3;
     // the view model holsters, swaps at the bottom of the arc and comes back up
     this.swapId = "";
@@ -768,7 +783,7 @@ export class Game {
     this.slots[d.slot] = id;
     this.current = d.slot;
     this.reloading = 0;
-    this.zoomed = false;
+    this.adsSuppressed = true;
     this.setViewModel();
     this.emit();
   }
@@ -816,20 +831,26 @@ export class Game {
     const g = makeWeapon(id);
 
     const arms = new THREE.Group();
-    const addArm = (x: number, y: number, z: number, ry: number, rx: number) => {
+    // A gloved hand: rounded palm, four curled fingers with a second phalanx,
+    // a thumb, a cuff and a forearm. Merged per material, so a fully modelled
+    // hand still costs two draw calls instead of four boxes.
+    const addArm = (x: number, y: number, z: number, ry: number, rx: number, curl = 1) => {
       const a = new THREE.Group();
-      const glove = new THREE.Mesh(new THREE.BoxGeometry(0.072, 0.088, 0.1), this.vmGlove);
-      const knuckles = new THREE.Mesh(new THREE.BoxGeometry(0.076, 0.03, 0.05), this.vmGlove);
-      knuckles.position.set(0, 0.03, -0.045);
-      const cuff = new THREE.Mesh(new THREE.BoxGeometry(0.086, 0.098, 0.055), this.vmSleeve);
-      cuff.position.z = 0.075;
-      const fore = new THREE.Mesh(new THREE.CylinderGeometry(0.042, 0.052, 0.32, 10), this.vmSleeve);
-      fore.rotation.x = Math.PI / 2;
-      fore.position.z = 0.26;
-      a.add(glove, knuckles, cuff, fore);
+      const m = new Merger();
+      m.addChamfer(0.078, 0.094, 0.108, 0.014, this.vmGlove, { z: 0.004 }, 6);
+      for (let i = 0; i < 4; i++) {
+        const t = (i - 1.5) * 0.0195;
+        m.addChamfer(0.018, 0.082, 0.03, 0.005, this.vmGlove, { x: t, y: 0.0, z: -0.05, rx: 0.3 * curl }, 8);
+        m.addChamfer(0.017, 0.03, 0.027, 0.004, this.vmGlove, { x: t, y: 0.03, z: -0.062, rx: 0.95 * curl }, 8);
+      }
+      m.addChamfer(0.026, 0.03, 0.064, 0.008, this.vmGlove, { x: -0.037, y: 0.026, z: -0.018, rz: 0.55, rx: -0.15 * curl }, 8);
+      m.addChamfer(0.09, 0.1, 0.05, 0.012, this.vmSleeve, { z: 0.074 }, 5);
+      m.addCyl(0.042, 0.052, 0.32, 10, this.vmSleeve, { z: 0.26, rx: Math.PI / 2 }, 4);
+      m.finish(a, false, false);
       a.position.set(x, y, z);
       a.rotation.set(rx, ry, 0);
       arms.add(a);
+      return a;
     };
     // trigger hand on the grip
     addArm(0.028, -0.075, 0.055, 0.22, 0.32);
@@ -856,6 +877,21 @@ export class Game {
     this.vmHolder.add(g);
     this.vmId = id;
     this.flash.position.set(0, 0.015, (g.userData.muzzle as number) - 0.05);
+
+    // ---- sight picture: centre this model's own rear sight on the camera axis
+    // the model carries a `sight` marker in its local space; placing the group
+    // at -sight puts that point exactly on the view ray, at a standoff that is
+    // tuned per weapon class so long guns and pistols both read correctly
+    const sight = (g.userData.sight as { x?: number; y: number; z: number } | undefined) ?? { y: 0.07, z: -0.02 };
+    const standoff = cat === "pistol" ? 0.30 : cat === "smg" ? 0.33 : cat === "sniper" ? 0.36 : 0.34;
+    this.adsPose = {
+      x: -(sight.x ?? 0),
+      y: -sight.y,
+      z: -standoff - sight.z,
+      rx: 0,
+      ry: 0,
+      rz: 0,
+    };
   }
 
   // =============== main loop ===============
@@ -925,7 +961,7 @@ export class Game {
     const len = Math.hypot(fx, fz) || 1;
     const speed =
       5.8 * WEAPONS[this.weaponId].moveSpeed * (this.boots ? 1.15 : 1) * (crouch ? 0.5 : 1) *
-      (input && this.is("walk") ? 0.55 : 1) * (this.zoomed ? 0.6 : 1);
+      (input && this.is("walk") ? 0.55 : 1) * (1 - this.adsAmt * (1 - WEAPONS[this.weaponId].adsMove));
     const s = Math.sin(this.yaw), c = Math.cos(this.yaw);
     const tx = ((fx * c + fz * s) / len) * speed;
     const tz = ((-fx * s + fz * c) / len) * speed;
@@ -979,10 +1015,13 @@ export class Game {
     this.cooldown -= dt;
     this.swing = Math.max(0, this.swing - dt * 3.5);
     this.kick *= Math.exp(-dt * 9);
-    this.flash.visible = false;
+    // the flash lives for a fixed 45 ms instead of a single frame, so it reads
+    // the same at 30 fps and at 200 fps
+    this.flashT = Math.max(0, this.flashT - dt);
+    this.flash.visible = this.flashT > 0;
 
     // ---- look sway: the weapon lags behind the camera, smoothed over time
-    const sens = 0.0022 * this.settings.sensitivity * (this.zoomed ? this.camera.fov / this.settings.fov : 1);
+    const sens = 0.0022 * this.settings.sensitivity * (this.camera.fov / this.settings.fov);
     const yawRate = (this.mouseDX * sens) / Math.max(dt, 0.004);
     const pitchRate = (this.mouseDY * sens) / Math.max(dt, 0.004);
     this.mouseDX = 0;
@@ -990,8 +1029,17 @@ export class Game {
     this.swayX = damp(this.swayX, clamp(yawRate * 0.55, -1.2, 1.2), 14, dt);
     this.swayY = damp(this.swayY, clamp(pitchRate * 0.55, -1.2, 1.2), 14, dt);
 
-    // ---- aiming and crouch/aerial blends
-    this.adsAmt = damp(this.adsAmt, this.zoomed && this.me.alive ? 1 : 0, 13, dt);
+    // ---- aiming: a per-weapon, time based raise, so a Deagle snaps up while
+    //      an AWP heaves into place; the eased value drives pose and FOV
+    {
+      const wd = stats(this.weaponId, this.level(this.weaponId));
+      const held = this.is("aim");
+      if (!held) this.adsSuppressed = false;
+      const want = held && !this.adsSuppressed && this.me.alive && this.overlay === "none" &&
+        wd.cat !== "knife" && this.swapId === "" && wd.adsFov > 0;
+      this.adsT = advanceAds(this.adsT, want, wd.adsTime, dt);
+      this.adsAmt = smoothstep(this.adsT);
+    }
 
     // ---- weapon draw / holster when the slot changes
     if (this.vmId !== this.weaponId) {
@@ -1034,10 +1082,8 @@ export class Game {
     if (this.was("slot2")) this.equip(2);
     if (this.was("slot3")) this.equip(3);
     if (this.was("lastWeapon")) this.equip(this.prevSlot);
-    if (this.was("aim")) {
-      if (w.zoomFov) this.zoomed = !this.zoomed;
-      else if (w.cat === "knife" && this.cooldown <= 0) this.fire(true);
-    }
+    // the aim button raises the sights (above); on a knife it is a slash
+    if (this.was("aim") && w.cat === "knife" && this.cooldown <= 0) this.fire(true);
     if (this.was("reload")) this.startReload();
     if (this.was("grenade")) this.throwGrenade();
     if ((w.auto ? this.is("fire") : this.was("fire")) && this.cooldown <= 0 && this.phase !== "over") this.fire(false);
@@ -1053,7 +1099,8 @@ export class Game {
       return;
     }
     this.reloading = w.reload;
-    this.zoomed = false;
+    // the weapon is tipped out of the sight line while reloading
+    this.adsSuppressed = true;
     sound.reload();
   }
 
@@ -1098,6 +1145,11 @@ export class Game {
       return;
     }
     const am = this.ammo[id];
+    if (!am) {
+      // no ammo record (weapon granted outside the shop): repair it defensively
+      this.fillAmmo(id);
+      return;
+    }
     if (am.mag <= 0) {
       this.cooldown = 0.25;
       sound.empty();
@@ -1110,8 +1162,10 @@ export class Game {
     sound.shot(w.cat);
     const moving = Math.min(1, this.vel.length() / 5);
     let spread = w.spread * (this.eye < 1.3 ? 0.6 : 1) + moving * 0.025 + (this.grounded ? 0 : 0.06);
-    if (w.cat === "sniper" && !this.zoomed) spread += 0.05;
-    if (this.zoomed && w.cat !== "sniper") spread *= 0.6;
+    // no-scope inaccuracy eases away as the sights come up; every other
+    // weapon tightens by the same 40 % it always did, now blended smoothly
+    if (w.cat === "sniper") spread += 0.05 * (1 - this.adsAmt);
+    else spread *= 1 - this.adsAmt * 0.4;
     const dir = this.lookDir();
     dir.x += rand(-spread, spread);
     dir.y += rand(-spread, spread);
@@ -1142,7 +1196,6 @@ export class Game {
       .add(new THREE.Vector3(Math.cos(this.yaw) * 0.15, -0.14, -Math.sin(this.yaw) * 0.15));
     this.tracer(start, end);
     this.netShot(id, start, end);
-    this.flash.visible = true;
     this.flash.material.rotation = rand(0, 6);
     const flashSize = 0.26 + Math.random() * 0.16 + w.recoil * 3;
     this.flash.scale.setScalar(flashSize);
@@ -1155,13 +1208,16 @@ export class Game {
     this.muzzleLight.position.y -= 0.12;
     this.muzzleLight.intensity = 30;
     this.flashFx = Math.min(1.5, this.flashFx + 0.95);
+    this.flashT = 0.045;
     // a short puff of burnt powder, drifting with the wind
     this.smoke.spawnMuzzle(this.muzzleLight.position, dir);
-    this.kick += w.recoil * (this.zoomed ? 0.8 : 1);
+    this.kick += w.recoil * (1 - this.adsAmt * 0.2);
     this.pitch = clamp(this.pitch + w.recoil * 0.25, -1.5, 1.5);
     this.yaw += rand(-w.recoil, w.recoil) * 0.2;
     this.swing = Math.min(1, this.swing + w.recoil * 8);
-    if (w.id === "awp" || w.id === "scout") this.zoomed = false;
+    // bolt action snipers get kicked hard off target instead of losing the
+    // scope, which no longer exists as a separate state
+    if (w.cat === "sniper") this.kick += w.recoil * 0.5 * this.adsAmt;
     if (am.mag === 0) this.startReload();
   }
 
@@ -1206,7 +1262,7 @@ export class Game {
       a.respawn = 3;
       a.deadTime = 0;
       if (a === this.me) {
-        this.zoomed = false;
+        this.adsSuppressed = true;
         this.reloading = 0;
         if (this.overlay === "shop") this.resume();
       }
@@ -1864,7 +1920,10 @@ export class Game {
     const w = WEAPONS[this.weaponId];
     // sprinting opens the lens a little: reads as speed without touching aim
     const sprint = clamp01((this.vel.length() - 4.2) / 1.8) * 3.4;
-    const fov = (this.zoomed && w.zoomFov ? w.zoomFov : this.settings.fov) + sprint;
+    // aiming narrows the lens to this weapon's sight FOV; both are blended, so
+    // the transition is a smooth zoom instead of a snap
+    const hipFov = this.settings.fov + sprint;
+    const fov = w.adsFov > 0 ? THREE.MathUtils.lerp(hipFov, w.adsFov, this.adsAmt) : hipFov;
     if (Math.abs(this.camera.fov - fov) > 0.01) {
       this.camera.fov = damp(this.camera.fov, fov, 13, this.dt);
       this.camera.updateProjectionMatrix();
@@ -1901,7 +1960,7 @@ export class Game {
     );
 
     /* ---- first person weapon ---- */
-    const scoped = this.zoomed && w.cat === "sniper";
+    const scoped = this.me.alive && w.cat === "sniper" && this.adsAmt > 0.6;
     this.vm.visible = this.me.alive && !scoped;
     const speed = this.vel.length();
     const pose = viewPose({
@@ -1921,6 +1980,7 @@ export class Game {
       crouch: this.crouchAmt,
       air: this.airAmt,
       sniper: w.cat === "sniper",
+      aim: this.adsPose,
     });
     this.vm.position.set(pose.px, pose.py, pose.pz);
     this.vm.rotation.set(pose.rx, pose.ry, pose.rz);
@@ -2023,7 +2083,7 @@ export class Game {
         // not throw the whole street out of focus
         this.focusDist = Number.isFinite(hit) ? Math.min(Math.max(hit, 10), 90) : 55;
       }
-      this.post.setFocus(this.focusDist, this.zoomed ? 0.3 : 1 + this.adsAmt * 0.35);
+      this.post.setFocus(this.focusDist, this.adsAmt > 0.6 && WEAPONS[this.weaponId].cat === "sniper" ? 0.3 : 1 + this.adsAmt * 0.35);
       this.post.setFeedback({
         flash: Math.min(1, this.flashFx),
         impact: this.damageT > 0 ? clamp01(this.damageT / 0.5) : 0,
@@ -2114,7 +2174,8 @@ export class Game {
       boots: this.boots, money: this.money, grenades: this.grenades, current: this.current, slots: { ...this.slots },
       owned: [...this.owned], levels: { ...this.levels }, ammo: JSON.parse(JSON.stringify(this.ammo)),
       reloading: Math.max(0, this.reloading), alive: this.me.alive, respawnIn: Math.max(0, this.me.respawn),
-      scoped: this.zoomed && WEAPONS[id].cat === "sniper", zoomed: this.zoomed, phase: this.phase, wave: this.wave,
+      scoped: this.me.alive && WEAPONS[id].cat === "sniper" && this.adsAmt > 0.6,
+      zoomed: this.adsAmt > 0.5, ads: this.adsAmt, phase: this.phase, wave: this.wave,
       restLeft: Math.max(0, this.restLeft), enemiesLeft: this.queue + (this.cfg.mode === "survival" ? this.aliveEnemies() : 0),
       kills: this.totalKills, scores: [...this.scores], wins: [...this.wins], round: this.round,
       timeLeft: Math.max(0, this.timeLeft), winner: this.winner, team: this.me.team, options: this.cfg.options,

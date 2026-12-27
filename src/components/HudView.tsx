@@ -19,9 +19,9 @@ export default function HudView({ hud, settings }: { hud: Hud; settings: Setting
         style={{ boxShadow: "inset 0 0 160px 50px rgba(200,0,0,0.85)", opacity: Math.max(hud.damage * 1.8, hud.hp < 30 ? 0.45 : 0) }}
       />
 
-      {/* scope */}
-      {hud.scoped && hud.alive && (
-        <div className="absolute inset-0">
+      {/* scope: fades in with the sight raise instead of popping */}
+      {hud.alive && hud.ads > 0.3 && w.cat === "sniper" && (
+        <div className="absolute inset-0" style={{ opacity: Math.min(1, (hud.ads - 0.3) / 0.35) }}>
           <div className="absolute inset-0" style={{ background: "radial-gradient(circle at center, transparent 37vmin, #000 37.5vmin)" }} />
           <div className="absolute left-0 top-1/2 h-px w-full bg-black" />
           <div className="absolute left-1/2 top-0 h-full w-px bg-black" />
@@ -30,8 +30,8 @@ export default function HudView({ hud, settings }: { hud: Hud; settings: Setting
       )}
 
       {/* crosshair */}
-      {!hud.scoped && hud.alive && w.cat !== "sniper" && (
-        <div className="absolute left-1/2 top-1/2">
+      {!hud.scoped && hud.alive && w.cat !== "sniper" && hud.ads < 0.95 && (
+        <div className="absolute left-1/2 top-1/2" style={{ opacity: 1 - hud.ads }}>
           {[[0, -1], [0, 1], [-1, 0], [1, 0]].map(([x, y]) => (
             <div key={`${x}${y}`} className="absolute" style={{
               background: settings.crosshair, width: x ? cs : 2, height: y ? cs : 2,
@@ -41,7 +41,9 @@ export default function HudView({ hud, settings }: { hud: Hud; settings: Setting
           ))}
         </div>
       )}
-      {!hud.scoped && hud.alive && w.cat === "sniper" && <div className="absolute left-1/2 top-1/2 h-1 w-1 -translate-x-1/2 -translate-y-1/2 rounded-full bg-white" />}
+      {!hud.scoped && hud.alive && w.cat === "sniper" && (
+        <div className="absolute left-1/2 top-1/2 h-1 w-1 -translate-x-1/2 -translate-y-1/2 rounded-full bg-white" style={{ opacity: 1 - Math.min(1, hud.ads * 3) }} />
+      )}
 
       {hud.hitmarker > 0 && (
         <div className={`absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 text-3xl font-thin ${hud.headshot ? "text-red-500" : "text-white"}`}>✕</div>

@@ -428,6 +428,30 @@ export interface ViewIn {
   crouch: number;
   air: number;
   sniper: boolean;
+  /**
+   * Weapon specific sight picture: the view-model offset that puts this
+   * weapon's rear sight exactly on the camera axis. Hip pose is blended into
+   * this by `ads`.
+   */
+  aim?: ViewAim;
+}
+
+/**
+ * ADS progress: linear in time so the transition takes exactly `adsTime`
+ * seconds regardless of frame rate, and slightly faster on the way down.
+ */
+export function advanceAds(t: number, want: boolean, adsTime: number, dt: number) {
+  const rate = 1 / Math.max(0.08, adsTime);
+  return want ? Math.min(1, t + rate * dt) : Math.max(0, t - rate * 1.15 * dt);
+}
+
+export interface ViewAim {
+  x: number;
+  y: number;
+  z: number;
+  rx: number;
+  ry: number;
+  rz: number;
 }
 
 export interface ViewPose {
@@ -447,13 +471,16 @@ export function viewPose(i: ViewIn): ViewPose {
   const ads = clamp01(i.ads);
   const breathe = Math.sin(t * 1.35);
 
-  // --- base: hip position, pulled to centre and up when aiming
-  let px = lerp(0.17, 0.0, ads);
-  let py = lerp(-0.165, -0.1, ads);
-  let pz = -0.48;
-  let rx = 0;
-  let ry = lerp(0.09, 0.0, ads);
-  let rz = 0;
+  // --- base: hip position, blended into this weapon's sight picture when
+  //     aiming (the aim pose is computed from the model's own rear sight, so
+  //     every gun lines its sights up on the camera axis)
+  const aim = i.aim ?? { x: 0, y: -0.1, z: -0.36, rx: 0, ry: 0, rz: 0 };
+  let px = lerp(0.17, aim.x, ads);
+  let py = lerp(-0.165, aim.y, ads);
+  let pz = lerp(-0.48, aim.z, ads);
+  let rx = lerp(0, aim.rx, ads);
+  let ry = lerp(0.09, aim.ry, ads);
+  let rz = lerp(0, aim.rz, ads);
 
   // --- idle breathing (stronger when aiming so the sight breathes)
   const brAmp = 0.0016 + ads * 0.0035;

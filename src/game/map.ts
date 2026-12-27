@@ -1,5 +1,6 @@
 import * as THREE from "three";
-import { boxGeo } from "./geo";
+import { boxGeo, Merger } from "./geo";
+import { crateWood, crateWoodDark } from "./materials";
 import {
   brick, concrete, concreteDark, groundSand, outerSand, plaster,
   sandstone, sandstoneDark,
@@ -219,6 +220,40 @@ function buildWall(o: Box, decor: THREE.Object3D, rnd: () => number) {
     }
     decor.add(rubble);
   }
+  // ---- surface relief: recessed stone courses and proud blocks. The static
+  // groups are merged per material, so this detail costs triangles only.
+  {
+    const alongX = o.w >= o.d;
+    const inward = alongX ? -Math.sign(o.z || 1) : -Math.sign(o.x || 1);
+    const faceW = alongX ? o.w : o.d;
+    const halfDepth = (alongX ? o.d : o.w) / 2;
+    for (const yy of [1.7, 3.4, 5.1, 6.8]) {
+      if (yy > o.h - 0.9) break;
+      const line = new THREE.Mesh(boxGeo(alongX ? faceW : 0.06, 0.05, alongX ? 0.06 : faceW, wallUV), sandstoneDark());
+      line.position.set(alongX ? 0 : inward * (halfDepth - 0.01), yy, alongX ? inward * (halfDepth - 0.01) : 0);
+      line.receiveShadow = true;
+      g.add(line);
+    }
+    const n = Math.max(4, Math.floor(faceW / 1.5));
+    for (let i = 0; i < n; i++) {
+      const along = -faceW / 2 + (i + 0.5) * (faceW / n) + (rnd() - 0.5) * 0.5;
+      const yy = 0.75 + Math.floor(rnd() * Math.max(1, (o.h - 1.6) / 0.6)) * 0.6;
+      const sw = 0.26 + rnd() * 0.36;
+      const sh = 0.15 + rnd() * 0.1;
+      const st = new THREE.Mesh(
+        boxGeo(alongX ? sw : 0.07, sh, alongX ? 0.07 : sw, wallUV),
+        rnd() > 0.45 ? sandstone() : sandstoneDark(),
+      );
+      st.position.set(
+        alongX ? along : inward * (halfDepth + 0.022),
+        yy,
+        alongX ? inward * (halfDepth + 0.022) : along,
+      );
+      st.castShadow = true;
+      st.receiveShadow = true;
+      g.add(st);
+    }
+  }
   g.position.set(o.x, 0, o.z);
   return g;
 }
@@ -315,7 +350,32 @@ function buildBuilding(o: Box, rnd: () => number) {
 /** wooden crate / plank deck that matches the collision footprint */
 function buildCrate(o: Box, rnd: () => number) {
   const g = new THREE.Group();
-  g.add(makeCrate(o.w, o.h, o.d, rnd() > 0.6));
+  if (o.w > 3 || o.d > 3) {
+    // a raisable deck: individual planks on joists under a side skirt, instead
+    // of one enormous cube. Collision is unchanged (same footprint and height).
+    const m = new Merger();
+    const rows = Math.max(3, Math.round(o.d / 0.27));
+    for (let i = 0; i < rows; i++) {
+      const z = -o.d / 2 + (i + 0.5) * (o.d / rows);
+      const len = o.w * (0.9 + rnd() * 0.1);
+      const x = (rnd() - 0.5) * (o.w - len);
+      m.addBox(len, 0.085, (o.d / rows) * 0.84, rnd() > 0.5 ? crateWood() : crateWoodDark(), { x, y: o.h - 0.045, z, ry: (rnd() - 0.5) * 0.03 }, 1.5);
+    }
+    for (const s2 of [-1, 1]) {
+      m.addBox(o.w, 0.17, 0.1, crateWoodDark(), { y: o.h - 0.155, z: s2 * (o.d / 2 - 0.04) }, 1.5);
+      m.addBox(0.1, 0.17, o.d, crateWoodDark(), { y: o.h - 0.155, x: s2 * (o.w / 2 - 0.04) }, 1.5);
+    }
+    const posts = Math.max(3, Math.round(o.w / 1.6));
+    for (let i = 0; i < posts; i++) {
+      const x = -o.w / 2 + 0.1 + i * ((o.w - 0.2) / Math.max(1, posts - 1));
+      for (const s2 of [-1, 1]) {
+        m.addBox(0.14, o.h - 0.09, 0.14, crateWoodDark(), { x, y: (o.h - 0.09) / 2, z: s2 * (o.d / 2 - 0.1) }, 1.6);
+      }
+    }
+    m.finish(g);
+  } else {
+    g.add(makeCrate(o.w, o.h, o.d, rnd() > 0.6));
+  }
   // small props resting on top — purely decorative, above the collision top
   const top = o.h;
   if (o.w > 4) {

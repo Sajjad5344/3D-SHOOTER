@@ -45,10 +45,21 @@ const tintedSteel = (color: number) => tinted(gunmetal(), "steelTint" + color, c
 class GunBuilder {
   private m = new Merger();
   muzzle = -0.4;
+  /**
+   * Rear sight / optic centre in model space. The ADS pose centres this point
+   * on the camera axis, so every weapon's sights line up exactly.
+   */
+  sight = { x: 0, y: 0.07, z: -0.05 };
 
   /** box helper; uv scales with size so textures never stretch */
   box(w: number, h: number, d: number, mat: THREE.Material, x = 0, y = 0, z = 0, rx = 0, ry = 0, rz = 0, uv = 1.6) {
     this.m.addBox(w, h, d, mat, { x, y, z, rx, ry, rz }, uv);
+    return this;
+  }
+
+  /** box with rounded edges (receivers, grips, stocks, optic bodies) */
+  chamfer(w: number, h: number, d: number, r: number, mat: THREE.Material, x = 0, y = 0, z = 0, rx = 0, ry = 0, rz = 0, uv = 1.6) {
+    this.m.addChamfer(w, h, d, r, mat, { x, y, z, rx, ry, rz }, uv);
     return this;
   }
 
@@ -83,6 +94,7 @@ class GunBuilder {
   finish(): THREE.Group {
     const g = this.m.finish(new THREE.Group(), true, false);
     g.userData.muzzle = this.muzzle;
+    g.userData.sight = { ...this.sight };
     return g;
   }
 }
@@ -152,6 +164,7 @@ function buildPistol(id: "glock" | "usp" | "deagle") {
 
 function buildUzi() {
   const b = new GunBuilder();
+  b.sight = { x: 0, y: 0.07, z: -0.02 };
   const body = tintedSteel(0x3a3d42);
   // receiver
   b.box(0.07, 0.085, 0.3, body, 0, 0.01, -0.06, 0, 0, 0, 2);
@@ -183,6 +196,7 @@ function buildUzi() {
 
 function buildMp5() {
   const b = new GunBuilder();
+  b.sight = { x: 0, y: 0.075, z: 0.02 };
   const body = tintedSteel(0x25282c);
   // receiver
   b.box(0.062, 0.08, 0.36, body, 0, 0.01, -0.02, 0, 0, 0, 2);
@@ -216,6 +230,7 @@ function buildMp5() {
 
 function buildP90() {
   const b = new GunBuilder();
+  b.sight = { x: 0, y: 0.06, z: 0.02 };
   const shell = olivePoly(0x5b6b4a);
   // main shell: bullpup profile
   b.box(0.075, 0.11, 0.42, shell, 0, 0.005, -0.02, 0, 0, 0, 2);
@@ -246,6 +261,7 @@ function buildP90() {
 
 function buildAk47() {
   const b = new GunBuilder();
+  b.sight = { x: 0, y: 0.08, z: 0.0 };
   const body = steelDark();
   // receiver
   b.box(0.06, 0.08, 0.3, body, 0, 0.01, 0.02, 0, 0, 0, 2);
@@ -290,6 +306,7 @@ function buildAk47() {
 
 function buildM4a1() {
   const b = new GunBuilder();
+  b.sight = { x: 0, y: 0.075, z: -0.09 };
   const body = steelDark();
   const polyMat = poly();
   // upper + lower receiver
@@ -337,6 +354,7 @@ function buildM4a1() {
 
 function buildAug() {
   const b = new GunBuilder();
+  b.sight = { x: 0, y: 0.09, z: 0.04 };
   const shell = olivePoly(0x4d5d3a);
   // bullpup body
   b.box(0.07, 0.1, 0.52, shell, 0, 0.0, 0.08, 0, 0, 0, 2);
@@ -368,6 +386,7 @@ function buildAug() {
 
 function buildSniper(id: "scout" | "awp" | "g3sg1") {
   const b = new GunBuilder();
+  b.sight = { x: 0, y: 0.085, z: 0.0 };
   const big = id === "awp" ? 1.12 : 1;
   const shellColor = id === "awp" ? 0x2f5d3a : id === "scout" ? 0x6d7456 : 0x44403a;
   const shell = olivePoly(shellColor);
@@ -413,6 +432,7 @@ function buildSniper(id: "scout" | "awp" | "g3sg1") {
 
 function buildKnife(id: "knife" | "karambit" | "katana") {
   const b = new GunBuilder();
+  b.sight = { x: 0, y: 0.1, z: -0.03 };
   if (id === "katana") {
     const bladeMat = steel();
     // blade with a subtle spine bevel
@@ -472,7 +492,23 @@ function buildKnife(id: "knife" | "karambit" | "katana") {
 }
 
 /** weapon mesh, muzzle points to -z. userData.muzzle = muzzle z */
+/**
+ * Weapon models are built once and cloned afterwards. `clone()` shares the
+ * geometry and material instances (they are immutable here), so a bot drawing
+ * a rifle or the player re-arming costs a handful of Object3D allocations
+ * instead of re-hulling, re-merging and re-uploading the mesh.
+ */
+const gunCache = new Map<string, THREE.Group>();
+
 export function makeWeapon(id: string): THREE.Group {
+  const hit = gunCache.get(id);
+  if (hit) return hit.clone(true);
+  const built = buildWeapon(id);
+  gunCache.set(id, built);
+  return built.clone(true);
+}
+
+function buildWeapon(id: string): THREE.Group {
   const known = WEAPONS[id];
   if (!known) return buildPistol("glock");
   switch (id) {

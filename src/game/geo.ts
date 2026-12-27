@@ -5,7 +5,8 @@
  * the visual detail goes up.
  */
 import * as THREE from "three";
-import { mergeGeometries } from "three/addons/utils/BufferGeometryUtils.js";
+import { mergeGeometries, mergeVertices } from "three/addons/utils/BufferGeometryUtils.js";
+import { ConvexGeometry } from "three/addons/geometries/ConvexGeometry.js";
 
 /** BoxGeometry face order is +x,-x,+y,-y,+z,-z with 4 verts each. */
 const FACE_DIMS: ((w: number, h: number, d: number) => [number, number])[] = [
@@ -36,6 +37,71 @@ export function scaleBoxUV(geo: THREE.BufferGeometry, w: number, h: number, d: n
 export function boxGeo(w: number, h: number, d: number, uvScale = 1) {
   const g = new THREE.BoxGeometry(w, h, d);
   return scaleBoxUV(g, w, h, d, uvScale);
+}
+
+/**
+ * Metric UVs: project every triangle onto its dominant axis plane and scale by
+ * metres, so a chamfered box tiles a texture at exactly the same density as a
+ * plain box on every face (including the bevels).
+ */
+export function metricUV(geo: THREE.BufferGeometry, uvScale = 1) {
+  const pos = geo.attributes.position as THREE.BufferAttribute;
+  if (!geo.attributes.normal) geo.computeVertexNormals();
+  const nor = geo.attributes.normal as THREE.BufferAttribute;
+  // convex hulls come back without UVs: give them a buffer and fill it below
+  if (!geo.attributes.uv) {
+    geo.setAttribute("uv", new THREE.BufferAttribute(new Float32Array(pos.count * 2), 2));
+  }
+  const uv = geo.attributes.uv as THREE.BufferAttribute;
+  for (let i = 0; i < pos.count; i++) {
+    const nx = Math.abs(nor.getX(i)), ny = Math.abs(nor.getY(i)), nz = Math.abs(nor.getZ(i));
+    const x = pos.getX(i) * uvScale, y = pos.getY(i) * uvScale, z = pos.getZ(i) * uvScale;
+    if (nx >= ny && nx >= nz) uv.setXY(i, z, y);
+    else if (ny >= nx && ny >= nz) uv.setXY(i, x, z);
+    else uv.setXY(i, x, y);
+  }
+  uv.needsUpdate = true;
+  return geo;
+}
+
+/**
+ * Beveled box: a box whose 12 edges are cut back at 45° and whose 8 corners are
+ * cut to triangles (26 faces, 44 triangles, indexed).
+ *
+ * Real objects never have a mathematically sharp 90° edge, and the bevel picks
+ * up a specular highlight along every silhouette — it is the single cheapest
+ * way to stop a primitive-built scene reading as "boxes". The hull is built
+ * from 24 inset corner points, so the outer dimensions are preserved exactly
+ * and collision, shadows and layout are untouched.
+ *
+ * Cheaper and crisper than RoundedBoxGeometry for hard surface props: 44 tris
+ * against 108.
+ */
+/** repeated prop sizes are hulled once and cloned from here */
+const chamferCache = new Map<string, THREE.BufferGeometry>();
+
+export function chamferGeo(w: number, h: number, d: number, r = 0.03, uvScale = 1) {
+  const key = `${w.toFixed(4)}|${h.toFixed(4)}|${d.toFixed(4)}|${r.toFixed(4)}|${uvScale}`;
+  const hit = chamferCache.get(key);
+  if (hit) return hit;
+  const g = buildChamfer(w, h, d, r, uvScale);
+  if (chamferCache.size < 320) chamferCache.set(key, g);
+  return g;
+}
+
+function buildChamfer(w: number, h: number, d: number, r: number, uvScale: number) {
+  const hx = w / 2, hy = h / 2, hz = d / 2;
+  const c = Math.max(0.0008, Math.min(r, hx * 0.6, hy * 0.6, hz * 0.6));
+  const pts: THREE.Vector3[] = [];
+  for (const sx of [-1, 1])
+    for (const sy of [-1, 1])
+      for (const sz of [-1, 1]) {
+        pts.push(new THREE.Vector3(sx * hx, sy * (hy - c), sz * (hz - c)));
+        pts.push(new THREE.Vector3(sx * (hx - c), sy * hy, sz * (hz - c)));
+        pts.push(new THREE.Vector3(sx * (hx - c), sy * (hy - c), sz * hz));
+      }
+  const g = new ConvexGeometry(pts);
+  return metricUV(mergeVertices(g), uvScale);
 }
 
 export function planeGeo(w: number, h: number, uvScale = 1) {
@@ -74,6 +140,15 @@ function applyXf(m: THREE.Matrix4, o?: Xf) {
  */
 export class Merger {
   private parts = new Map<THREE.Material, THREE.BufferGeometry[]>();
+  /**
+   * Every box the players can walk up to or hold gets rounded edges. Real
+   * objects never have a mathematically sharp 90° edge, and the bevel picks up
+   * a specular highlight along the silhouette — this is the single cheapest
+   * way to stop a primitive-based scene reading as "boxes". Outer dimensions
+   * are preserved exactly (the rounding is inset), so collision, shadows and
+   * layout are unaffected.
+   */
+  autoChamfer = true;
 
   add(geo: THREE.BufferGeometry, mat: THREE.Material, xf?: Xf) {
     const m = new THREE.Matrix4();
@@ -89,11 +164,21 @@ export class Merger {
   }
 
   addBox(w: number, h: number, d: number, mat: THREE.Material, xf?: Xf, uvScale = 1) {
+    const thin = Math.min(w, h, d);
+    if (this.autoChamfer && thin >= 0.06) {
+      const r = Math.min(0.034, thin * 0.24);
+      return this.add(chamferGeo(w, h, d, r, uvScale), mat, xf);
+    }
     return this.add(boxGeo(w, h, d, uvScale), mat, xf);
   }
 
   addCyl(rTop: number, rBot: number, h: number, seg: number, mat: THREE.Material, xf?: Xf, uvScale = 1) {
     return this.add(cylGeo(rTop, rBot, h, seg, uvScale), mat, xf);
+  }
+
+  /** box with rounded edges — use for anything the player walks past closely */
+  addChamfer(w: number, h: number, d: number, r: number, mat: THREE.Material, xf?: Xf, uvScale = 1) {
+    return this.add(chamferGeo(w, h, d, r, uvScale), mat, xf);
   }
 
   get empty() {
