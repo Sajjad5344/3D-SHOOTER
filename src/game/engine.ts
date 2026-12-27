@@ -492,6 +492,9 @@ export class Game {
   private setupPost() {
     const q = this.settings.quality;
     if (q === "low") {
+      // no post at all on the low preset: release the HDR buffers
+      this.post?.dispose();
+      this.post = null;
       this.postActive = false;
       return;
     }
