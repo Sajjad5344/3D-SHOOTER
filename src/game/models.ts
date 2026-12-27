@@ -564,16 +564,20 @@ function part(key: string, build: (m: Merger) => void) {
   return g;
 }
 
-/** camo fabric tinted per team / per enemy type */
+/** camo fabric tinted per team / per enemy type — sheen keeps the cloth soft */
 function uniformMat(color: number) {
   return once("uniform" + color, () => {
     const map = cloneTex(burlapTex().map, 3, 3);
-    return new THREE.MeshStandardMaterial({
+    return new THREE.MeshPhysicalMaterial({
       map,
       normalMap: cloneTex(burlapTex().normalMap, 3, 3),
       color,
       roughness: 0.94,
       metalness: 0,
+      sheen: 0.45,
+      sheenRoughness: 0.88,
+      sheenColor: new THREE.Color(0xfff0d8),
+      envMapIntensity: 0.85,
     });
   });
 }
@@ -581,24 +585,39 @@ function uniformMat(color: number) {
 const pantsMat = () =>
   once("pants", () => {
     const map = cloneTex(burlapTex().map, 2, 2);
-    return new THREE.MeshStandardMaterial({
+    return new THREE.MeshPhysicalMaterial({
       map,
       normalMap: cloneTex(burlapTex().normalMap, 2, 2),
       color: 0x3a4034,
       roughness: 0.95,
       metalness: 0,
+      sheen: 0.4,
+      sheenRoughness: 0.9,
+      sheenColor: new THREE.Color(0xdcd2c0),
+      envMapIntensity: 0.8,
     });
   });
 
 const gearMat = () =>
   once("gear", () => new THREE.MeshStandardMaterial({ color: 0x24261f, roughness: 0.82, metalness: 0.08 }));
 
+/** organic surface: soft specular lobe + a warm sheen stand-in for subsurface */
 const skinMat = () =>
-  once("skin", () => new THREE.MeshStandardMaterial({ color: 0xc79b73, roughness: 0.72, metalness: 0 }));
+  once("skin", () =>
+    new THREE.MeshPhysicalMaterial({
+      color: 0xc79b73, roughness: 0.62, metalness: 0,
+      sheen: 0.3, sheenRoughness: 0.7, sheenColor: new THREE.Color(0xff9c78),
+      specularIntensity: 0.7, ior: 1.4,
+    }),
+  );
 
+/** smoked goggle lens: smooth dielectric over metal so it mirrors the sky */
 const visorMat = () =>
   once("visor", () =>
-    new THREE.MeshStandardMaterial({ color: 0x171c1c, roughness: 0.18, metalness: 0.9, envMapIntensity: 1.4 }),
+    new THREE.MeshPhysicalMaterial({
+      color: 0x121719, roughness: 0.07, metalness: 0.55, ior: 1.9,
+      envMapIntensity: 2.1, clearcoat: 1, clearcoatRoughness: 0.03,
+    }),
   );
 
 export function makeSoldier(color: number, name?: string, scale = 1): SoldierParts {

@@ -73,6 +73,97 @@ rig, and the world stayed at ~51 static meshes thanks to the merged batching.
 
 ---
 
+## Real-time rendering pipeline — `src/game/post.ts`, `engine.ts`
+
+The frame is no longer drawn straight to the canvas. The scene (and then the
+first-person view model into a cleared depth buffer, exactly as before) is
+rendered once into a **half-float HDR render target that carries a depth
+texture**, and a small chain of passes turns that into the final image. Every
+pass is either a three.js addon that ships with the library or a shader in
+`post.ts` — no extra rendering dependencies were added.
+
+```
+scene + viewmodel → HDR target (MSAA, depth texture)
+                  → SSAO (half res) → depth-aware blur → multiply back
+                  → SSR (ultra)
+                  → bloom
+                  → ACES tone map + sRGB (OutputPass)
+                  → grade (curve, split tone, vignette)
+                  → SMAA / FXAA → canvas
+```
+
+### Screen space ambient occlusion
+A custom 16-sample hemisphere kernel in `AO_FRAG`: view-space normals are
+reconstructed from the depth buffer, samples that fall outside the screen or
+behind the surface are discarded, and the occlusion is range-weighted so it
+does not bleed across silhouettes. It runs at **half resolution** (a quarter of
+the pixels), is cleaned by a depth-aware 3×3 blur, and is multiplied back into
+the HDR image at 0.85 strength — that is what darkens crate seams, wall
+corners and the gap under every prop. Sky pixels (`d ≈ 1`) and the view model
+(everything closer than 1.1 m, which is drawn with its own camera) are skipped.
+
+### Screen space reflections
+`SSR_FRAG` marches 18 steps along the reflection vector, thickness-tested
+against the depth buffer, with a Fresnel gate so only grazing angles reflect.
+It is restricted to the `ultra` preset because it is the most expensive pass
+here; on the other tiers metal and glass still reflect through the PMREM
+environment map.
+
+### HDR, bloom and grading
+Emissives are authored **above 1.0 in linear space** (`glow()` in
+`materials.ts`), so `UnrealBloomPass` grows halos around lanterns, muzzle
+flashes and fire while ordinary lit surfaces stay crisp. Tone mapping moved
+from the renderer into `OutputPass` (ACES + sRGB), and a final display-referred
+grade adds a soft S-curve, cool shadows / warm highlights and a gentle vignette
+so the image reads like a graded frame instead of a raw render.
+
+### Anti-aliasing
+The HDR target is multisampled (4× up to ~2 MP, 2× up to ~4.6 MP, off above
+that so the memory cost stays bounded), and a post-AA pass cleans up shading
+aliasing: SMAA on `high`/`ultra`, FXAA on `medium`.
+
+### Materials
+`materials.ts` now returns `MeshPhysicalMaterial` for the surfaces that need a
+second specular lobe:
+* **metal** — `gunmetal`, `brass`, `rustedMetal`, `paintedMetal`: a thin
+  clearcoat film (oil, paint, varnish) over a metalness=1 base, with a high ior.
+* **plastic** — `polymer`: heavy, very smooth clearcoat like injection-moulded
+  polymer.
+* **wood** — `gunWood`: light lacquer over the grain.
+* **cloth / organic** — `cloth`, `teamFabric`, `burlap`, uniforms, skin and the
+  foliage shaders use *sheen*, the soft grazing-angle rim that fabric and waxy
+  leaf surfaces actually have.
+* **glass** — `glass()`: an almost mirror-smooth dielectric with a strong ior
+  and a 2.6× environment intensity, used for window panes, lantern panes and
+  goggle lenses.
+* **emissive** — `glow()` returns an HDR `MeshBasicMaterial`; lanterns flicker
+  in the 2.6–3.2 range and bloom for free. All of it is cached and shared, so
+  the shader program count stays at one variant per material type.
+
+### Lighting and atmosphere
+A warm key sun (3.4 intensity, PCF soft shadows with a per-tier radius), a
+sky/ground hemisphere fill, a cool sky-side rim light that separates
+silhouettes from the background, and a PMREM environment map for image based
+ambient. Dynamic lights use physical decay (`PointLight(…, distance 16,
+decay 2)`), the fog colour is now exported from `sky.ts` (`HORIZON`) and is the
+exact haze colour of the painted sky, so distant geometry dissolves into the
+horizon instead of ending on a mismatched grey band.
+
+### Cost and fallbacks
+| preset | HDR chain | SSAO | SSR | bloom | grade | AA | shadow map |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| low | – (direct render) | – | – | – | – | – | 1024, no IBL |
+| medium | ✓ | – | – | ✓ | – | FXAA | 1024 |
+| high | ✓ | ✓ | – | ✓ | ✓ | MSAA + SMAA | 2048 |
+| ultra | ✓ | ✓ | ✓ | ✓ | ✓ | MSAA + SMAA | 4096 |
+
+If the driver cannot provide float render targets, or anything in the chain
+throws, `Post` reports it, the engine switches back to the plain forward path
+and gameplay is untouched. Choosing the `low` preset also skips the whole
+chain.
+
+---
+
 ## Visual overhaul
 
 The gameplay, physics, networking, AI, economy and controls are untouched. What
@@ -141,8 +232,8 @@ match never hitches on first draw.
 Visual detail is nearly free in draw calls: `Merger` (`geo.ts`) collapses each
 model to one mesh per material, and `mergeStatic` collapses the entire
 battlefield — walls, buildings, crates, props, rubble — into ~40 meshes plus a
-handful of instanced scatters. The whole level renders in about **52k triangles
-and ~55 draw calls**, and every tiling surface scales its UVs to its real size,
+handful of instanced scatters. The whole level renders in about **53.5k triangles
+and ~66 draw calls**, and every tiling surface scales its UVs to its real size,
 so nothing stretches.
 
 A `low` quality preset drops the IBL, shadows, denser scatters and shadow

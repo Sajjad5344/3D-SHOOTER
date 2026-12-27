@@ -25,6 +25,22 @@ function standard(m: PBRMaps, extra: THREE.MeshStandardMaterialParameters = {}, 
   return mat;
 }
 
+/**
+ * MeshPhysicalMaterial variant of `standard()`: same procedural maps, plus the
+ * lobes that make metal, coated plastic and fabric read as real surfaces
+ * (clearcoat for lacquer/paint, sheen for cloth, explicit ior for dielectrics).
+ */
+function physical(m: PBRMaps, extra: THREE.MeshPhysicalMaterialParameters = {}, rep = 1, repY = rep) {
+  return new THREE.MeshPhysicalMaterial({
+    map: rep === 1 ? m.map : cloneTex(m.map, rep, repY),
+    normalMap: rep === 1 ? m.normalMap : cloneTex(m.normalMap, rep, repY),
+    roughnessMap: rep === 1 ? m.rm : cloneTex(m.rm, rep, repY),
+    metalnessMap: rep === 1 ? m.rm : cloneTex(m.rm, rep, repY),
+    color: 0xffffff,
+    ...extra,
+  });
+}
+
 const cache = new Map<string, THREE.Material>();
 
 function once<T extends THREE.Material>(key: string, make: () => T): T {
@@ -77,10 +93,20 @@ export const crateWoodDark = () =>
   );
 
 export const paintedMetal = () =>
-  once("paintedMetal", () => standard(paintedMetalTex(), { roughness: 1, metalness: 1 }));
+  once("paintedMetal", () =>
+    physical(paintedMetalTex(), {
+      roughness: 1, metalness: 1, envMapIntensity: 1.05,
+      clearcoat: 0.6, clearcoatRoughness: 0.34, ior: 1.55,
+    }),
+  );
 
 export const rustedMetal = () =>
-  once("rustedMetal", () => standard(rustTex(), { roughness: 1, metalness: 1 }));
+  once("rustedMetal", () =>
+    physical(rustTex(), {
+      roughness: 1, metalness: 1, envMapIntensity: 1.0,
+      clearcoat: 0.1, clearcoatRoughness: 0.8,
+    }),
+  );
 
 export const rock = () =>
   once("rock", () => standard(rockTex(), { roughness: 1, metalness: 1 }));
@@ -91,7 +117,12 @@ export const rockPale = () =>
   );
 
 export const burlap = () =>
-  once("burlap", () => standard(burlapTex(), { roughness: 1, metalness: 0 }));
+  once("burlap", () =>
+    physical(burlapTex(), {
+      roughness: 1, metalness: 0,
+      sheen: 0.5, sheenRoughness: 0.9, sheenColor: 0xfff2e0,
+    }),
+  );
 
 // palms bend from the base: same curve for bark and fronds so the crown
 // never detaches from the trunk
@@ -106,37 +137,60 @@ export const palmBark = () =>
 
 export const gunmetal = () =>
   once("gunmetal", () =>
-    standard(gunmetalTex(), { roughness: 1, metalness: 1, envMapIntensity: 1.15 }),
+    physical(gunmetalTex(), {
+      roughness: 1, metalness: 1, envMapIntensity: 1.4,
+      clearcoat: 0.34, clearcoatRoughness: 0.26, ior: 2.2,
+    }),
   );
 
 export const gunmetalDark = () =>
   once("gunmetalDark", () =>
-    standard(gunmetalTex(), { roughness: 1, metalness: 1, color: 0x8b8f96 }),
+    physical(gunmetalTex(), {
+      roughness: 1, metalness: 1, color: 0x8b8f96, envMapIntensity: 1.3,
+      clearcoat: 0.26, clearcoatRoughness: 0.3, ior: 2.2,
+    }),
   );
 
 export const polymer = () =>
   once("polymer", () =>
-    standard(polymerTex(), { roughness: 1, metalness: 1, envMapIntensity: 0.8 }),
+    physical(polymerTex(), {
+      roughness: 1, metalness: 1, envMapIntensity: 0.9,
+      clearcoat: 0.95, clearcoatRoughness: 0.16, ior: 1.46,
+    }),
   );
 
 export const gunWood = () =>
   once("gunWood", () =>
-    standard(gunWoodTex(), { roughness: 1, metalness: 0, envMapIntensity: 0.7 }),
+    physical(gunWoodTex(), {
+      roughness: 1, metalness: 0, envMapIntensity: 0.75,
+      clearcoat: 0.18, clearcoatRoughness: 0.38,
+    }),
   );
 
 export const brass = () =>
-  once("brass", () => standard(brassTex(), { roughness: 1, metalness: 1 }));
+  once("brass", () =>
+    physical(brassTex(), {
+      roughness: 1, metalness: 1, envMapIntensity: 1.45,
+      clearcoat: 0.2, clearcoatRoughness: 0.25, ior: 2.0,
+    }),
+  );
 
 /* ------------------------- flat / misc ------------------------- */
 
 export const teamFabric = (color: number) =>
   once("teamFabric" + color, () =>
-    standard(burlapTex(), { roughness: 1, metalness: 0, color }),
+    physical(burlapTex(), {
+      roughness: 1, metalness: 0, color,
+      sheen: 0.55, sheenRoughness: 0.85, sheenColor: 0xfff0dc,
+    }),
   );
 
 export const cloth = (color: number) =>
   once("cloth" + color, () =>
-    standard(burlapTex(), { roughness: 1, metalness: 0, color }),
+    physical(burlapTex(), {
+      roughness: 1, metalness: 0, color,
+      sheen: 0.6, sheenRoughness: 0.9, sheenColor: 0xffeedd,
+    }),
   );
 
 /* ------------------------- foliage ------------------------- */
@@ -145,13 +199,16 @@ export const frond = () =>
   once("frond", () => {
     const t = frondTex();
     return windMaterial(
-      new THREE.MeshStandardMaterial({
+      new THREE.MeshPhysicalMaterial({
         map: t,
         alphaTest: 0.45,
         side: THREE.DoubleSide,
         roughness: 0.85,
         metalness: 0,
         color: 0xbfd08a,
+        // waxy leaf cuticle: a tight sheen rim instead of a plastic highlight
+        sheen: 0.6, sheenRoughness: 0.42, sheenColor: new THREE.Color(0xd9e8a8),
+        envMapIntensity: 0.7,
       }),
       { expr: PALM_WIND, amp: 0.3, speed: 0.72 },
     );
@@ -161,13 +218,15 @@ export const grass = () =>
   once("grass", () => {
     const t = grassTex();
     return windMaterial(
-      new THREE.MeshStandardMaterial({
+      new THREE.MeshPhysicalMaterial({
         map: t,
         alphaTest: 0.4,
         side: THREE.DoubleSide,
         roughness: 0.9,
         metalness: 0,
         color: 0xcbbd8e,
+        sheen: 0.5, sheenRoughness: 0.55, sheenColor: new THREE.Color(0xe4dbb0),
+        envMapIntensity: 0.7,
       }),
       { expr: "clamp(position.y * 1.7, 0.0, 1.0)", amp: 0.1, speed: 1.45 },
     );
@@ -177,13 +236,15 @@ export const shrub = () =>
   once("shrub", () => {
     const t = shrubTex();
     return windMaterial(
-      new THREE.MeshStandardMaterial({
+      new THREE.MeshPhysicalMaterial({
         map: t,
         alphaTest: 0.4,
         side: THREE.DoubleSide,
         roughness: 0.9,
         metalness: 0,
         color: 0xa8b47c,
+        sheen: 0.5, sheenRoughness: 0.5, sheenColor: new THREE.Color(0xc8d69a),
+        envMapIntensity: 0.7,
       }),
       { expr: "clamp(position.y * 1.15, 0.0, 1.0)", amp: 0.075, speed: 1.05 },
     );
@@ -227,6 +288,43 @@ export function emissiveGlow(color: number, opacity = 1) {
     depthWrite: false,
     blending: THREE.AdditiveBlending,
   });
+}
+
+/* ------------------------- glass & HDR emitters ------------------------- */
+
+/**
+ * Physically based glass for panes and lenses: an almost mirror-smooth
+ * dielectric with a strong ior so the environment reflection (PMREM sky)
+ * dominates instead of a flat tint. Kept additive-transparent with depth
+ * writes off so it layers over the interior without sorting artefacts.
+ */
+export function glass(tint = 0x1d2a31, opacity = 0.32) {
+  return once("glass" + tint + opacity, () =>
+    new THREE.MeshPhysicalMaterial({
+      color: tint,
+      metalness: 0,
+      roughness: 0.04,
+      ior: 1.52,
+      clearcoat: 1,
+      clearcoatRoughness: 0.02,
+      envMapIntensity: 2.6,
+      transparent: true,
+      opacity,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+    }),
+  );
+}
+
+/**
+ * Solid HDR emitter. The colour is pushed above 1.0 in linear space so it
+ * survives ACES tone mapping as a blown-out core and feeds the bloom pass —
+ * that is what makes a lantern read as a light source rather than a yellow box.
+ */
+export function glow(color = 0xffb35c, intensity = 3.0) {
+  return once("glow" + color + intensity, () =>
+    new THREE.MeshBasicMaterial({ color: new THREE.Color(color).multiplyScalar(intensity) }),
+  );
 }
 
 /** darken/lighten an existing shared material into a variant (cached) */

@@ -75,6 +75,15 @@ export default function SettingsPanel({ settings, onChange, onClose }: Props) {
                 ))}
               </div>
             </Row>
+            <div className="px-1 text-[11px] leading-relaxed opacity-60">
+              {settings.quality === "ultra"
+                ? "HDR + SSAO + بازتاب فضای صفحه (SSR) + بلوم + سایه نرم + SMAA"
+                : settings.quality === "high"
+                  ? "HDR + SSAO + بلوم + سایه نرم + SMAA"
+                  : settings.quality === "medium"
+                    ? "HDR + بلوم + FXAA"
+                    : "رندر مستقیم بدون افکت پس‌پردازش"}
+            </div>
             {slider("روشنایی (Brightness)", "brightness", 0.5, 1.8, 0.05, (v) => Math.round(v * 100) + "%")}
             {slider("میدان دید (FOV)", "fov", 60, 100, 1, (v) => v + "°")}
             {slider("بلندی صدا", "volume", 0, 1, 0.05, (v) => Math.round(v * 100) + "%")}

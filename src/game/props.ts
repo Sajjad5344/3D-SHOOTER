@@ -13,8 +13,8 @@ import { mergeGeometries } from "three/addons/utils/BufferGeometryUtils.js";
 import { Merger, boxGeo, planeGeo } from "./geo";
 import {
   brass, burlap, cloth, concrete, contactShadowMaterial, crateWood, crateWoodDark, decalMaterial,
-  frond as frondMat, grass as grassMat, gunmetal, paintedMetal, palmBark, plaster, polymer,
-  rock as rockMat, rockPale, rustedMetal, shrub as shrubMat, tinted,
+  frond as frondMat, glass, glow, grass as grassMat, gunmetal, paintedMetal, palmBark, plaster,
+  polymer, rock as rockMat, rockPale, rustedMetal, shrub as shrubMat, tinted,
 } from "./materials";
 import {
   bulletHoleTex, crackTex, mulberry32, scorchTex, softCircleTex, stainTex,
@@ -577,6 +577,12 @@ export function makeWindow(w = 1.1, h = 1.5, shutterColor = 0x4c6b57) {
       m.addBox(w, 0.05, 0.05, gunmetal(), { z: -0.08 });
     }),
   );
+  // glazed pane: a smooth dielectric reflection over the dark interior reads
+  // as real glass from any angle, and it picks up the sky through PMREM
+  const pane = new THREE.Mesh(new THREE.PlaneGeometry(w, h), glass(0x2c3a42, 0.26));
+  pane.position.set(0, 0, -0.085);
+  pane.renderOrder = 2;
+  g.add(pane);
   const shutter = tinted(crateWoodDark(), "shutter" + shutterColor, shutterColor);
   for (const s of [-1, 1]) {
     const mesh = new THREE.Mesh(new THREE.BoxGeometry(w * 0.48, h * 0.94, 0.05), shutter);
@@ -602,8 +608,11 @@ const lanternGlows: { mat: THREE.MeshBasicMaterial; phase: number }[] = [];
 
 export function updateLanterns(t: number) {
   for (const l of lanternGlows) {
-    const f = 0.86 + 0.09 * Math.sin(t * 2.6 + l.phase) + 0.05 * Math.sin(t * 7.1 + l.phase * 2.3);
-    l.mat.color.setRGB(Math.min(1, 1.0 * f), Math.min(1, 0.82 * f), Math.min(1, 0.56 * f));
+    // flame flicker, kept above 1.0 in linear space so the core stays a
+    // blown-out HDR light and the bloom pass grows the halo for us
+    const f = 0.9 + 0.08 * Math.sin(t * 2.6 + l.phase) + 0.04 * Math.sin(t * 7.1 + l.phase * 2.3);
+    const k = 2.9 * f;
+    l.mat.color.setRGB(1.0 * k, 0.78 * k, 0.5 * k);
   }
 }
 
@@ -617,10 +626,25 @@ export function makeLantern() {
       m.addBox(0.3, 0.03, 0.06, gunmetal(), { y: 0.28, z: -0.14 });
     }),
   );
-  const glowMat = new THREE.MeshBasicMaterial({ color: 0xffcf87 });
+  const glowMat = glow(0xffc078, 2.9).clone();
+  glowMat.toneMapped = false;
   lanternGlows.push({ mat: glowMat, phase: Math.random() * 6.28 });
-  const glow = new THREE.Mesh(new THREE.BoxGeometry(0.1, 0.16, 0.1), glowMat);
-  g.add(glow);
+  const core = new THREE.Mesh(new THREE.BoxGeometry(0.1, 0.16, 0.1), glowMat);
+  g.add(core);
+  // thin glass panes around the core catch the sky and sell the housing;
+  // all four sides are merged so a lantern still costs a single extra draw call
+  const sides: THREE.BufferGeometry[] = [];
+  for (const [x, z, rot] of [
+    [0.082, 0, Math.PI / 2], [-0.082, 0, Math.PI / 2], [0, 0.082, 0], [0, -0.082, Math.PI],
+  ] as const) {
+    const q = new THREE.PlaneGeometry(0.15, 0.235);
+    q.rotateY(rot);
+    q.translate(x, 0, z);
+    sides.push(q);
+  }
+  const panes = new THREE.Mesh(mergeAll(sides), glass(0x2a1e12, 0.3));
+  panes.renderOrder = 2;
+  g.add(panes);
   return g;
 }
 

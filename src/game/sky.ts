@@ -13,6 +13,13 @@ import { skyTex } from "./textures";
 /** direction the sun light comes from (matches the painted sun in the sky) */
 export const SUN_DIR = new THREE.Vector3(0.47, 0.85, 0.28).normalize();
 
+/**
+ * Haze colour sampled from the sky gradient at eye level. The fog uses exactly
+ * this value, so distant geometry dissolves into the horizon band instead of
+ * ending on a mismatched grey wall.
+ */
+export const HORIZON = 0xccd3cc;
+
 export interface SkyEnv {
   envMap: THREE.Texture | null;
   dispose: () => void;
@@ -22,8 +29,9 @@ export function setupSky(scene: THREE.Scene, renderer: THREE.WebGLRenderer, qual
   const tex = skyTex();
   scene.background = tex;
 
-  // hazy air that dissolves the far desert into the horizon
-  scene.fog = new THREE.Fog(0xcbc6b2, 48, 205);
+  // hazy air that dissolves the far desert into the horizon band. Distances sit
+  // just inside the playable radius so the world never visibly ends.
+  scene.fog = new THREE.Fog(HORIZON, 52, 210);
 
   let envMap: THREE.Texture | null = null;
   if (quality !== "low") {

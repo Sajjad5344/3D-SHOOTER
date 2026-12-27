@@ -18,6 +18,7 @@ import { decalMaterial } from "./materials";
 import { sound } from "./audio";
 import type { Action, Settings } from "./settings";
 import type { Msg, Net } from "./net";
+import { Post } from "./post";
 import {
   clamp01, damp, dampAngle, shortAngle, smoothstep, lerp as mixv, Spring,
   soldierPose, viewPose, updateWind,
@@ -119,6 +120,8 @@ export class Game {
   private vmSupport: THREE.Group | null = null;
   private vmSupportBase = new THREE.Vector3(-0.03, -0.072, -0.2);
   private sun = new THREE.DirectionalLight(0xfff1d6, 2.2);
+  private post: Post | null = null;
+  private postActive = false;
   private raf = 0;
   private last = performance.now();
   private settings: Settings;
@@ -231,19 +234,31 @@ export class Game {
 
     // ---- sky, image based lighting and the warm desert sun ----
     this.skyEnv = setupSky(this.scene, this.renderer, settings.quality);
-    this.sun.color.set(0xfff0d2);
-    this.sun.intensity = 3.1;
+    this.sun.color.set(0xfff3da);
+    this.sun.intensity = 3.4;
     this.sun.position.copy(SUN_DIR).multiplyScalar(80);
     const sc = this.sun.shadow.camera;
     sc.left = sc.bottom = -56;
     sc.right = sc.top = 56;
     sc.near = 10;
     sc.far = 210;
-    this.sun.shadow.bias = -0.0004;
-    this.sun.shadow.normalBias = 0.035;
-    this.sun.shadow.radius = 2;
+    this.sun.shadow.bias = -0.00035;
+    this.sun.shadow.normalBias = 0.03;
+    this.sun.shadow.radius = 2.2;
     this.scene.add(this.sun);
-    this.scene.add(new THREE.HemisphereLight(0xbcd8f5, 0x6d5537, 0.7));
+
+    // sky/ground bounce. The hemisphere light approximates the irradiance that
+    // the bright sand and the blue dome scatter back into shadowed surfaces.
+    const hemi = new THREE.HemisphereLight(0xc4dcf7, 0x7a5f3d, 0.62);
+    hemi.position.set(0, 40, 0);
+    this.scene.add(hemi);
+
+    // cool sky-side rim: separates silhouettes from the background without
+    // costing a shadow map
+    const skyRim = new THREE.DirectionalLight(0x9fc4ef, 0.42);
+    skyRim.position.set(-SUN_DIR.x * 60, 26, -SUN_DIR.z * 60);
+    this.scene.add(skyRim);
+    this.scene.add(skyRim.target);
     const env = buildMap(this.scene, settings.quality);
     this.envUpdate = env.update;
 
@@ -452,8 +467,11 @@ export class Game {
     setTextureAnisotropy(Math.min(8, this.renderer.capabilities.getMaxAnisotropy()));
     const shadows = q !== "low";
     this.renderer.shadowMap.enabled = shadows;
-    this.renderer.shadowMap.type = q === "ultra" || q === "high" ? THREE.PCFSoftShadowMap : THREE.PCFShadowMap;
+    // PCF honours shadow.radius, which is what gives the soft penumbra; the
+    // higher tiers spend their resolution on a wider, smoother kernel
+    this.renderer.shadowMap.type = THREE.PCFShadowMap;
     this.sun.castShadow = shadows;
+    this.sun.shadow.radius = q === "ultra" ? 4.2 : q === "high" ? 3 : q === "medium" ? 2 : 1.2;
     const size = q === "ultra" ? 4096 : q === "high" ? 2048 : 1024;
     this.sun.shadow.mapSize.set(size, size);
     this.sun.shadow.map?.dispose();
@@ -467,6 +485,45 @@ export class Game {
     });
     this.renderer.domElement.style.filter = `brightness(${s.brightness})`;
     this.resize();
+    this.setupPost();
+  }
+
+  /** build / reconfigure the HDR post-processing chain */
+  private setupPost() {
+    const q = this.settings.quality;
+    if (q === "low") {
+      this.postActive = false;
+      return;
+    }
+    const w = this.container.clientWidth || window.innerWidth;
+    const h = this.container.clientHeight || window.innerHeight;
+    // the chain owns a lot of fixed-size state (MSAA sample count, bloom mips,
+    // AO half-res buffers), so a tier change simply rebuilds it
+    if (this.post && this.post.quality !== q) {
+      this.post.dispose();
+      this.post = null;
+    }
+    if (!this.post) {
+      try {
+        this.post = new Post({
+          renderer: this.renderer,
+          scene: this.scene,
+          camera: this.camera,
+          vmScene: this.vmScene,
+          vmCamera: this.vmCamera,
+          quality: q,
+          width: w,
+          height: h,
+        });
+        this.postActive = !this.post.failed;
+      } catch (err) {
+        console.warn("HDR pipeline unavailable, using forward rendering", err);
+        this.post = null;
+        this.postActive = false;
+        return;
+      }
+    }
+    this.post.setSize(w, h);
   }
 
   private resize = () => {
@@ -476,6 +533,7 @@ export class Game {
     this.camera.aspect = this.vmCamera.aspect = w / h;
     this.camera.updateProjectionMatrix();
     this.vmCamera.updateProjectionMatrix();
+    this.post?.setSize(w, h);
   };
 
   private bindInput() {
@@ -1852,10 +1910,16 @@ export class Game {
       this.vmSupport.rotation.set(0.3 + dip * 0.45, -0.5 + dip * 0.2, dip * 0.2);
     }
 
-    this.renderer.clear();
-    this.renderer.render(this.scene, this.camera);
-    this.renderer.clearDepth();
-    this.renderer.render(this.vmScene, this.vmCamera);
+    if (this.postActive && this.post && !this.post.failed) {
+      this.postActive = this.post.render(this.dt);
+    }
+    if (!this.postActive) {
+      this.renderer.setRenderTarget(null);
+      this.renderer.clear();
+      this.renderer.render(this.scene, this.camera);
+      this.renderer.clearDepth();
+      this.renderer.render(this.vmScene, this.vmCamera);
+    }
   }
 
   private showBanner(title: string, sub: string) {
@@ -1901,6 +1965,8 @@ export class Game {
     cancelAnimationFrame(this.raf);
     this.releaseLock();
     this.cleanup.forEach((f) => f());
+    this.post?.dispose();
+    this.post = null;
     this.skyEnv?.dispose();
     this.scene.traverse((o) => {
       const m = o as THREE.Mesh;
