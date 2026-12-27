@@ -132,26 +132,118 @@ void main() {
 }
 `;
 
-/** multiplies the HDR scene by the AO buffer */
-const AO_APPLY_FRAG = /* glsl */ `
+/**
+ * Scene composite: ambient occlusion, then the aerial perspective term.
+ *
+ * The haze is reconstructed in world space from the depth buffer, so it obeys a
+ * real exponential height falloff — thicker in the basin, thin up high — and it
+ * scatters warm toward the sun. That single term is what gives distance its
+ * depth: the far mesas sink into the same air the near props stand in.
+ */
+const COMPOSITE_FRAG = /* glsl */ `
 precision highp float;
 varying vec2 vUv;
+${DEPTH_UTILS}
 uniform sampler2D tScene;
 uniform sampler2D tAO;
-uniform float uStrength;
+uniform float uAOStrength;
+uniform mat4 uCamWorld;
+uniform vec3 uCamPos;
+uniform vec3 uSunDir;
+uniform vec3 uFogColor;
+uniform vec3 uSunHaze;
+uniform float uAir;
+uniform float uAirNear;
+uniform float uAirFar;
+uniform float uHeightFalloff;
 
 void main() {
   vec3 c = texture2D(tScene, vUv).rgb;
-  float ao = texture2D(tAO, vUv).x;
-  gl_FragColor = vec4(c * mix(1.0, ao, uStrength), 1.0);
+
+  if (uAOStrength > 0.001) {
+    float ao = texture2D(tAO, vUv).x;
+    c *= mix(1.0, ao, uAOStrength);
+  }
+
+  float d = texture2D(tDepth, vUv).x;
+  if (d < 0.99999) {
+    vec3 vp = viewPos(vUv);
+    float dist = length(vp);
+    vec3 wpos = (uCamWorld * vec4(vp, 1.0)).xyz;
+    float dens = exp(-max(wpos.y, 0.0) * uHeightFalloff);
+    float amt = smoothstep(uAirNear, uAirFar, dist) * mix(0.4, 1.0, dens) * uAir;
+    float sunAmt = pow(max(dot(normalize(wpos - uCamPos), uSunDir), 0.0), 4.0);
+    c = mix(c, mix(uFogColor, uSunHaze, sunAmt), clamp(amt, 0.0, 0.72));
+  }
+
+  gl_FragColor = vec4(c, 1.0);
 }
 `;
 
-const COPY_FRAG = /* glsl */ `
+/* ------------------------------------------------------------------ *
+ * god rays — light shafts through the palms and the wall
+ * ------------------------------------------------------------------ */
+
+const RAY_MASK_FRAG = /* glsl */ `
 precision highp float;
 varying vec2 vUv;
 uniform sampler2D tScene;
-void main() { gl_FragColor = vec4(texture2D(tScene, vUv).rgb, 1.0); }
+uniform sampler2D tDepth;
+uniform vec2 uSunUV;
+uniform vec2 uAspect;
+uniform float uThreshold;
+
+void main() {
+  vec3 c = texture2D(tScene, vUv).rgb;
+  float d = texture2D(tDepth, vUv).x;
+  float sky = step(0.9995, d);
+  float lum = max(max(c.r, c.g), c.b);
+  float m = sky * smoothstep(uThreshold, uThreshold * 1.9, lum);
+  // only the air around the sun scatters, not the whole dome
+  float radial = 1.0 - smoothstep(0.22, 0.95, length((vUv - uSunUV) * uAspect));
+  gl_FragColor = vec4(c * m * radial, 1.0);
+}
+`;
+
+const RAY_BLUR_FRAG = /* glsl */ `
+precision highp float;
+varying vec2 vUv;
+uniform sampler2D tSrc;
+uniform vec2 uSunUV;
+uniform vec2 uAspect;
+uniform float uStep;
+uniform float uDecay;
+
+void main() {
+  vec2 delta = (vUv - uSunUV) * uAspect * uStep;
+  vec2 uv = vUv;
+  vec3 sum = vec3(0.0);
+  float w = 1.0;
+  float tot = 0.0;
+  for (int i = 0; i < 12; i++) {
+    sum += texture2D(tSrc, uv).rgb * w;
+    tot += w;
+    uv -= delta;
+    w *= uDecay;
+  }
+  gl_FragColor = vec4(sum / max(tot, 0.0001), 1.0);
+}
+`;
+
+const RAY_COMPOSE_FRAG = /* glsl */ `
+precision highp float;
+varying vec2 vUv;
+uniform sampler2D tDiffuse;
+uniform sampler2D tRays;
+uniform float uStrength;
+
+void main() {
+  vec3 c = texture2D(tDiffuse, vUv).rgb;
+  vec3 rays = texture2D(tRays, vUv).rgb;
+  // conservative gain: the shafts are HDR, and they are also fed to the bloom
+  // pass downstream, so a raw add would blow out the frame
+  gl_FragColor = vec4(c + rays * uStrength * 0.55, 1.0);
+}
 `;
 
 /**
@@ -165,12 +257,16 @@ varying vec2 vUv;
 uniform sampler2D tDiffuse;
 uniform float uVignette;
 uniform float uContrast;
+uniform float uSat;
+uniform vec3 uTint;
 
 void main() {
   vec3 c = texture2D(tDiffuse, vUv).rgb;
   float luma = dot(c, vec3(0.2126, 0.7152, 0.0722));
   // split tone: cool shadows, warm highlights
   c *= mix(vec3(0.96, 0.99, 1.05), vec3(1.04, 1.005, 0.955), clamp(luma, 0.0, 1.0));
+  // weather grade: saturation and a tint that follows the dust loading
+  c = mix(vec3(dot(c, vec3(0.2126, 0.7152, 0.0722))), c, uSat) * uTint;
   // soft contrast curve, no clipping
   c = mix(c, smoothstep(0.0, 1.0, c), uContrast);
   // vignette, measured from the frame diagonal
@@ -297,6 +393,23 @@ class QuadPass extends Pass {
   }
 }
 
+export interface PostLook {
+  fogColor: THREE.Color;
+  sunHaze: THREE.Color;
+  sunDir: THREE.Vector3;
+  air: number;
+  airNear?: number;
+  airFar?: number;
+  heightFalloff?: number;
+  ray: number;
+  sat: number;
+  tint: THREE.Color;
+  vignette: number;
+  contrast: number;
+}
+
+const SUN_WORK = new THREE.Vector3();
+
 export interface PostOptions {
   renderer: THREE.WebGLRenderer;
   scene: THREE.Scene;
@@ -323,8 +436,14 @@ export class Post {
   private aoPass!: QuadPass;
   private aoBlurPass!: QuadPass;
   private applyPass!: QuadPass;
-  private copyPass!: QuadPass;
   private ssrPass!: QuadPass;
+  private rayMaskPass!: QuadPass;
+  private rayBlurPass!: QuadPass;
+  private rayBlurPass2!: QuadPass;
+  private rayCompose!: QuadPass;
+  private rayA!: THREE.WebGLRenderTarget;
+  private rayB!: THREE.WebGLRenderTarget;
+  private rayMask!: THREE.WebGLRenderTarget;
   private bloom!: UnrealBloomPass;
   private gradePass!: QuadPass;
   private output!: OutputPass;
@@ -335,6 +454,8 @@ export class Post {
   quality: Quality;
   /** set when the pipeline could not be set up or blew up at runtime */
   failed = false;
+  /** current god ray strength (0 when the sun is off screen) */
+  private rayStrength = 0;
 
   constructor(o: PostOptions) {
     this.renderer = o.renderer;
@@ -418,17 +539,67 @@ export class Post {
     };
     this.aoBlurPass = new QuadPass(quadMaterial(AO_BLUR_FRAG, blurUniforms), this.aoBlurTarget);
 
-    // ---- composite the AO back over the HDR scene
+    // ---- composite AO + aerial perspective back over the HDR scene
     this.applyPass = new QuadPass(
-      quadMaterial(AO_APPLY_FRAG, {
+      quadMaterial(COMPOSITE_FRAG, {
+        tDepth: { value: this.depth },
         tScene: { value: this.rt.texture },
         tAO: { value: this.aoBlurTarget.texture },
-        uStrength: { value: 0.85 },
+        uAOStrength: { value: 0.85 },
+        uProj: { value: this.camera.projectionMatrix.clone() },
+        uProjInv: { value: new THREE.Matrix4() },
+        uCamWorld: { value: this.camera.matrixWorld.clone() },
+        uCamPos: { value: new THREE.Vector3() },
+        uSunDir: { value: new THREE.Vector3(0, 1, 0) },
+        uFogColor: { value: new THREE.Color(0xccd3cc) },
+        uSunHaze: { value: new THREE.Color(0xffe9c4) },
+        uAir: { value: 0.4 },
+        uAirNear: { value: 26 },
+        uAirFar: { value: 190 },
+        uHeightFalloff: { value: 0.045 },
       }),
     );
 
-    // ---- fall back to a straight copy when AO is off
-    this.copyPass = new QuadPass(quadMaterial(COPY_FRAG, { tScene: { value: this.rt.texture } }));
+    // ---- god rays: mask the sun, streak it radially, add it back
+    const rayW = Math.max(2, Math.floor(dw / 4));
+    const rayH = Math.max(2, Math.floor(dh / 4));
+    const rayOpts = {
+      type: THREE.HalfFloatType,
+      minFilter: THREE.LinearFilter,
+      magFilter: THREE.LinearFilter,
+      depthBuffer: false,
+      stencilBuffer: false,
+      generateMipmaps: false,
+    } as const;
+    this.rayMask = new THREE.WebGLRenderTarget(rayW, rayH, rayOpts);
+    this.rayA = new THREE.WebGLRenderTarget(rayW, rayH, rayOpts);
+    this.rayB = new THREE.WebGLRenderTarget(rayW, rayH, rayOpts);
+    this.rayMaskPass = new QuadPass(
+      quadMaterial(RAY_MASK_FRAG, {
+        tScene: { value: this.rt.texture },
+        tDepth: { value: this.depth },
+        uSunUV: { value: new THREE.Vector2(0.5, 0.5) },
+        uAspect: { value: new THREE.Vector2(dw / dh, 1) },
+        uThreshold: { value: 1.6 },
+      }),
+      this.rayMask,
+    );
+    const rayBlurUniforms = (src: THREE.Texture) => ({
+      tSrc: { value: src },
+      uSunUV: { value: new THREE.Vector2(0.5, 0.5) },
+      uAspect: { value: new THREE.Vector2(dw / dh, 1) },
+      uStep: { value: 0.11 },
+      uDecay: { value: 0.955 },
+    });
+    this.rayBlurPass = new QuadPass(quadMaterial(RAY_BLUR_FRAG, rayBlurUniforms(this.rayMask.texture)), this.rayA);
+    this.rayBlurPass2 = new QuadPass(quadMaterial(RAY_BLUR_FRAG, rayBlurUniforms(this.rayA.texture)), this.rayB);
+    this.rayCompose = new QuadPass(
+      quadMaterial(RAY_COMPOSE_FRAG, {
+        tDiffuse: { value: null },
+        tRays: { value: this.rayB.texture },
+        uStrength: { value: 0 },
+      }),
+    );
 
     // ---- ssr
     this.ssrPass = new QuadPass(
@@ -447,11 +618,17 @@ export class Post {
     this.bloom = new UnrealBloomPass(new THREE.Vector2(dw, dh), 0.42, 0.62, 1.02);
     this.output = new OutputPass();
     this.gradePass = new QuadPass(
-      quadMaterial(GRADE_FRAG, { tDiffuse: { value: null }, uVignette: { value: 0.24 }, uContrast: { value: 0.2 } }),
+      quadMaterial(GRADE_FRAG, {
+        tDiffuse: { value: null },
+        uVignette: { value: 0.24 },
+        uContrast: { value: 0.2 },
+        uSat: { value: 1 },
+        uTint: { value: new THREE.Color(0xffffff) },
+      }),
     );
 
-    this.composer.addPass(this.copyPass);
     this.composer.addPass(this.applyPass);
+    this.composer.addPass(this.rayCompose);
     this.composer.addPass(this.ssrPass);
     this.composer.addPass(this.bloom);
     this.composer.addPass(this.output);
@@ -468,9 +645,13 @@ export class Post {
     this.quality = q;
     const composited = q !== "low";
     const ao = q === "high" || q === "ultra";
-    this.applyPass.enabled = ao;
+    const rays = q === "high" || q === "ultra";
+    this.applyPass.enabled = composited;
+    // the AO buffer is only produced on the top tiers; the composite pass then
+    // runs with AO strength 0 and still does the aerial perspective
     this.aoPass.enabled = ao;
-    this.copyPass.enabled = composited && !ao;
+    (this.applyPass.material.uniforms.uAOStrength.value as number) = ao ? 0.85 : 0;
+    this.rayCompose.enabled = rays;
     this.ssrPass.enabled = q === "ultra";
     this.bloom.enabled = composited;
     this.output.enabled = composited;
@@ -498,6 +679,47 @@ export class Post {
     return composited;
   }
 
+  /**
+   * Per frame atmosphere feed. Everything the composite, the rays and the grade
+   * need, packed into one call so the engine owns the atmosphere model and the
+   * pipeline just renders it.
+   */
+  setLook(l: PostLook) {
+    const cu = this.applyPass.material.uniforms;
+    (cu.uFogColor.value as THREE.Color).copy(l.fogColor);
+    (cu.uSunHaze.value as THREE.Color).copy(l.sunHaze);
+    (cu.uSunDir.value as THREE.Vector3).copy(l.sunDir);
+    cu.uAir.value = l.air;
+    if (l.airNear !== undefined) cu.uAirNear.value = l.airNear;
+    if (l.airFar !== undefined) cu.uAirFar.value = l.airFar;
+    if (l.heightFalloff !== undefined) cu.uHeightFalloff.value = l.heightFalloff;
+
+    const gu = this.gradePass.material.uniforms;
+    (gu.uTint.value as THREE.Color).copy(l.tint);
+    gu.uSat.value = l.sat;
+    gu.uVignette.value = l.vignette;
+    gu.uContrast.value = l.contrast;
+
+    // god rays: project the sun, fade them out as it leaves the frame
+    if (!this.rayCompose.enabled) {
+      this.rayStrength = 0;
+      return;
+    }
+    this.camera.updateMatrixWorld();
+    // sample the sun direction inside the far plane: a point past it would
+    // project behind the camera and kill the rays
+    SUN_WORK.copy(this.camera.position).addScaledVector(l.sunDir, this.camera.far * 0.35).project(this.camera);
+    const behind = SUN_WORK.z > 1;
+    const edge = Math.max(Math.abs(SUN_WORK.x), Math.abs(SUN_WORK.y));
+    const vis = behind ? 0 : THREE.MathUtils.clamp(1 - (edge - 0.85) / 0.55, 0, 1);
+    this.rayStrength = vis * l.ray;
+    const sx = SUN_WORK.x * 0.5 + 0.5;
+    const sy = SUN_WORK.y * 0.5 + 0.5;
+    (this.rayMaskPass.material.uniforms.uSunUV.value as THREE.Vector2).set(sx, sy);
+    (this.rayBlurPass.material.uniforms.uSunUV.value as THREE.Vector2).set(sx, sy);
+    (this.rayBlurPass2.material.uniforms.uSunUV.value as THREE.Vector2).set(sx, sy);
+  }
+
   setSize(width: number, height: number) {
     this.width = Math.max(2, Math.floor(width));
     this.height = Math.max(2, Math.floor(height));
@@ -513,6 +735,15 @@ export class Post {
     (this.aoPass.material.uniforms.uTexel.value as THREE.Vector2).set(1 / dw, 1 / dh);
     (this.aoBlurPass.material.uniforms.uTexel.value as THREE.Vector2).set(1 / aoW, 1 / aoH);
     (this.ssrPass.material.uniforms.uTexel.value as THREE.Vector2).set(1 / dw, 1 / dh);
+    const rayW = Math.max(2, Math.floor(dw / 4));
+    const rayH = Math.max(2, Math.floor(dh / 4));
+    this.rayMask.setSize(rayW, rayH);
+    this.rayA.setSize(rayW, rayH);
+    this.rayB.setSize(rayW, rayH);
+    const aspect = new THREE.Vector2(dw / dh, 1);
+    for (const pass of [this.rayMaskPass, this.rayBlurPass, this.rayBlurPass2]) {
+      (pass.material.uniforms.uAspect.value as THREE.Vector2).copy(aspect);
+    }
     // the composer forwards the device size to every pass (bloom mips, SMAA)
     this.composer.setPixelRatio(pr);
     this.composer.setSize(this.width, this.height);
@@ -530,6 +761,12 @@ export class Post {
       (this.aoPass.material.uniforms.uProj.value as THREE.Matrix4).copy(this.camera.projectionMatrix);
       (this.ssrPass.material.uniforms.uProj.value as THREE.Matrix4).copy(this.camera.projectionMatrix);
 
+      // the aerial perspective needs the camera basis and world position
+      const cu = this.applyPass.material.uniforms;
+      (cu.uProj.value as THREE.Matrix4).copy(this.camera.projectionMatrix);
+      (cu.uCamWorld.value as THREE.Matrix4).copy(this.camera.matrixWorld);
+      (cu.uCamPos.value as THREE.Vector3).setFromMatrixPosition(this.camera.matrixWorld);
+
       r.setRenderTarget(this.rt);
       r.clear();
       r.render(this.scene, this.camera);
@@ -541,6 +778,16 @@ export class Post {
         this.aoPass.renderToTarget(r);
         (this.aoBlurPass.material.uniforms.tAO.value as THREE.Texture) = this.aoTarget.texture;
         this.aoBlurPass.renderToTarget(r);
+      }
+      if (this.rayCompose.enabled) {
+        // push the current strength every frame: the sun can leave the screen
+        // between frames and stale rays must not stick around
+        this.rayCompose.material.uniforms.uStrength.value = this.rayStrength;
+        if (this.rayStrength > 0.001) {
+          this.rayMaskPass.renderToTarget(r);
+          this.rayBlurPass.renderToTarget(r);
+          this.rayBlurPass2.renderToTarget(r);
+        }
       }
       this.composer.render(dt);
       return true;
@@ -558,6 +805,13 @@ export class Post {
     this.depth.dispose();
     this.aoTarget.dispose();
     this.aoBlurTarget.dispose();
+    this.rayMask.dispose();
+    this.rayA.dispose();
+    this.rayB.dispose();
+    this.rayMaskPass.dispose();
+    this.rayBlurPass.dispose();
+    this.rayBlurPass2.dispose();
+    this.rayCompose.dispose();
     this.aoPass.dispose();
     this.aoBlurPass.dispose();
     this.bloom.dispose();

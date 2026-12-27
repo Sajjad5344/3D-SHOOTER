@@ -5,7 +5,7 @@ import {
   sandstone, sandstoneDark,
 } from "./materials";
 import {
-  DecalBatch, decalMaterialFor, distantScenery, dustMotes, grassField, makeAmmoBox,
+  DecalBatch, decalMaterialFor, distantScenery, grassField, makeAmmoBox,
   makeAwning, makeCrate, makeDrum, makeJerseyBarrier, makeLantern, makePallet, makePipe,
   makeFlag, makePlanks, makeRubble, makeSandbagWall, makeTyre, makeWindow, mergeStatic, palmGrove,
   updateLanterns,
@@ -664,10 +664,6 @@ export function buildMap(scene: THREE.Scene, quality: Quality = "high"): MapEnv 
   const wallCrackMesh = wallCracks.build();
   if (wallCrackMesh) scene.add(wallCrackMesh);
 
-  /* ---------------- atmosphere ---------------- */
-  const dust = dustMotes(low ? 120 : 340, 30, 8);
-  scene.add(dust.points);
-
   /* ---------------- animated dressing: flags, lanterns ---------------- */
   const flags: { update: (t: number) => void }[] = [];
   const flagGroup = new THREE.Group();
@@ -684,7 +680,6 @@ export function buildMap(scene: THREE.Scene, quality: Quality = "high"): MapEnv 
   return {
     update: (dt: number) => {
       t += dt;
-      dust.update(dt);
       updateLanterns(t);
       for (const f of flags) f.update(t);
     },

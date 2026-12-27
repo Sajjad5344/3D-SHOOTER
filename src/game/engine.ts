@@ -12,7 +12,9 @@ import {
 } from "./map";
 import { makeSoldier, makeWeapon, HIP_Y, LEG_Y, type SoldierParts } from "./models";
 import { makeGrenade } from "./props";
-import { setupSky, SUN_DIR, type SkyEnv } from "./sky";
+import { setupSky, makeSkyDome, SUN_DIR, type SkyDome, type SkyEnv } from "./sky";
+import { Atmosphere } from "./atmosphere";
+import { AirDust, BillboardField, SmokePool } from "./particles";
 import { bulletHoleTex, burlapTex, cloneTex, flashTex, scorchTex, setTextureAnisotropy, softCircleTex } from "./textures";
 import { decalMaterial } from "./materials";
 import { sound } from "./audio";
@@ -21,7 +23,7 @@ import type { Msg, Net } from "./net";
 import { Post } from "./post";
 import {
   clamp01, damp, dampAngle, shortAngle, smoothstep, lerp as mixv, Spring,
-  soldierPose, viewPose, updateWind,
+  soldierPose, viewPose, updateWind, wind,
 } from "./anim";
 
 export type Mode = "survival" | "dm";
@@ -66,6 +68,14 @@ const newAnim = (): AnimState => ({
 interface Grenade { mesh: THREE.Object3D; vel: THREE.Vector3; time: number; mine: boolean }
 
 type FxMat = THREE.SpriteMaterial | THREE.MeshBasicMaterial | THREE.LineBasicMaterial;
+
+/* scratch objects: the per frame atmosphere path must not allocate */
+const SIZE_TMP = new THREE.Vector2();
+const WIND_TMP = new THREE.Vector2();
+const MIST_TMP = new THREE.Vector2();
+const DEBRIS_TMP = new THREE.Vector2();
+const SMOKE_TMP = new THREE.Vector2();
+const puff = new THREE.Vector3();
 interface FxBurst {
   objs: THREE.Object3D[];
   mat: FxMat | null;
@@ -202,6 +212,13 @@ export class Game {
   private grenadeList: Grenade[] = [];
   private fx: FxBurst[] = [];
   private skyEnv: SkyEnv | null = null;
+  private dome: SkyDome | null = null;
+  private atmo!: Atmosphere;
+  private dust: AirDust | null = null;
+  private mist: BillboardField | null = null;
+  private debris: BillboardField | null = null;
+  private smoke!: SmokePool;
+  private particleTier = "";
   private envUpdate: ((dt: number) => void) | null = null;
   private muzzleLight!: THREE.PointLight;
   private impacts: THREE.Mesh[] = [];
@@ -253,6 +270,16 @@ export class Game {
     hemi.position.set(0, 40, 0);
     this.scene.add(hemi);
 
+    // weather model: owns the live atmosphere the sky, particles and post
+    // processing all read from
+    this.atmo = new Atmosphere(this.scene, this.sun, hemi, this.renderer);
+    this.atmo.setQuality(settings.quality);
+
+    // the visible sky is a shader dome (drifting clouds, HDR sun) that follows
+    // the camera; the PMREM canvas sky is kept purely for image based lighting
+    this.dome = makeSkyDome();
+    this.scene.add(this.dome.mesh);
+
     // cool sky-side rim: separates silhouettes from the background without
     // costing a shadow map
     const skyRim = new THREE.DirectionalLight(0x9fc4ef, 0.42);
@@ -261,6 +288,11 @@ export class Game {
     this.scene.add(skyRim.target);
     const env = buildMap(this.scene, settings.quality);
     this.envUpdate = env.update;
+
+    // ambient particle layers + the pooled smoke used by weapons and impacts
+    this.smoke = new SmokePool(280);
+    this.scene.add(this.smoke.points);
+    this.setupParticles(settings.quality);
 
     // world space muzzle flash light, always present so no shader recompiles
     this.muzzleLight = new THREE.PointLight(0xffcf8a, 0, 16, 2);
@@ -463,7 +495,10 @@ export class Game {
     const q = s.quality;
     const ratio = { low: 0.65, medium: 1, high: Math.min(devicePixelRatio, 1.5), ultra: Math.min(devicePixelRatio, 2) }[q];
     this.renderer.setPixelRatio(ratio);
-    this.renderer.toneMappingExposure = q === "low" ? 1.14 : 1.1;
+    // the atmosphere owns the exposure (weather breathes it), so the tier only
+    // supplies the base value
+    const exposure = q === "low" ? 1.14 : 1.1;
+    this.renderer.toneMappingExposure = exposure;
     setTextureAnisotropy(Math.min(8, this.renderer.capabilities.getMaxAnisotropy()));
     const shadows = q !== "low";
     this.renderer.shadowMap.enabled = shadows;
@@ -476,14 +511,14 @@ export class Game {
     this.sun.shadow.mapSize.set(size, size);
     this.sun.shadow.map?.dispose();
     this.sun.shadow.map = null;
-    const fog = this.scene.fog as THREE.Fog;
-    fog.near = q === "low" ? 40 : 52;
-    fog.far = q === "low" ? 130 : 210;
     this.scene.traverse((o) => {
       const m = (o as THREE.Mesh).material as THREE.Material | undefined;
       if (m) m.needsUpdate = true;
     });
     this.renderer.domElement.style.filter = `brightness(${s.brightness})`;
+    this.atmo.setQuality(q);
+    this.atmo.setExposureBase(exposure);
+    this.setupParticles(q);
     this.resize();
     this.setupPost();
   }
@@ -834,6 +869,8 @@ export class Game {
     this.time += dt;
     this.hitT = Math.max(0, this.hitT - dt);
     this.damageT = Math.max(0, this.damageT - dt);
+    // weather first: it sets the wind scale the foliage and particles read
+    this.atmo.update(dt);
     updateWind(dt);
     this.envUpdate?.(dt);
     this.muzzleLight.intensity *= Math.exp(-dt * 26);
@@ -912,6 +949,12 @@ export class Game {
       if (this.stepAcc > 2.4) {
         this.stepAcc = 0;
         if (moving > 3.5) sound.step();
+        if (moving > 2.2) {
+          puff.set(me.pos.x, me.pos.y + 0.08, me.pos.z);
+          this.smoke.spawn(puff, {
+            count: 3, size: [0.14, 0.72], life: [0.5, 1.05], spread: 0.16, rise: 0.22, speed: 0.55, tint: 0.1,
+          });
+        }
       }
     }
     me.yaw = this.yaw;
@@ -1077,7 +1120,6 @@ export class Game {
       this.spawnSparks(end, 0xb91c1c, head ? 12 : 6);
     } else if (bestT === wall) {
       this.spawnSparks(end, 0xffe2a8, 4);
-      this.spawnDust(end, 0xbfa77e, 3);
       this.addImpact(end);
     }
 
@@ -1098,6 +1140,8 @@ export class Game {
     this.muzzleLight.position.copy(this.eyePos()).addScaledVector(dir, 0.9);
     this.muzzleLight.position.y -= 0.12;
     this.muzzleLight.intensity = 30;
+    // a short puff of burnt powder, drifting with the wind
+    this.smoke.spawnMuzzle(this.muzzleLight.position, dir);
     this.kick += w.recoil * (this.zoomed ? 0.8 : 1);
     this.pitch = clamp(this.pitch + w.recoil * 0.25, -1.5, 1.5);
     this.yaw += rand(-w.recoil, w.recoil) * 0.2;
@@ -1707,8 +1751,9 @@ export class Game {
     this.fx.push({ objs: [fire], mat: fire.material, life: 0.34, max: 0.34, vels: null, grow: 8, maxOpacity: 0.95 });
 
     this.spawnSparks(p, 0xffa326, 34, 10);
-    this.spawnSmoke(p, 14, 0x8b7b63, 1.5);
-    this.spawnDust(p, 0xc4ab84, 12);
+    this.smoke.spawn(p, {
+      count: 18, size: [0.5, 2.9], life: [1.6, 3.4], spread: 0.9, rise: 1.1, speed: 2.4, tint: 0.62,
+    });
     this.addScorch(p);
 
     if (!mine) return;
@@ -1756,42 +1801,6 @@ export class Game {
     this.fx.push({ objs, mat, life: 0.45, max: 0.45, vels });
   }
 
-  /** billowing dust puff, used for impacts and explosions */
-  private spawnDust(p: THREE.Vector3, color: number, n: number) {
-    const mat = new THREE.SpriteMaterial({
-      map: softCircleTex(), color, transparent: true, opacity: 0.45, depthWrite: false,
-    });
-    const objs: THREE.Object3D[] = [];
-    const vels: THREE.Vector3[] = [];
-    for (let i = 0; i < n; i++) {
-      const s = new THREE.Sprite(mat);
-      s.position.copy(p).add(new THREE.Vector3(rand(-0.15, 0.15), rand(-0.1, 0.2), rand(-0.15, 0.15)));
-      s.scale.setScalar(0.35 + Math.random() * 0.3);
-      this.scene.add(s);
-      objs.push(s);
-      vels.push(new THREE.Vector3(rand(-0.9, 0.9), rand(0.1, 0.9), rand(-0.9, 0.9)));
-    }
-    this.fx.push({ objs, mat, life: 0.8, max: 0.8, vels, grow: 1.6, gravity: -0.6, maxOpacity: 0.5 });
-  }
-
-  /** slow rising smoke column */
-  private spawnSmoke(p: THREE.Vector3, n: number, color: number, size: number) {
-    const mat = new THREE.SpriteMaterial({
-      map: softCircleTex(), color, transparent: true, opacity: 0.5, depthWrite: false,
-    });
-    const objs: THREE.Object3D[] = [];
-    const vels: THREE.Vector3[] = [];
-    for (let i = 0; i < n; i++) {
-      const s = new THREE.Sprite(mat);
-      s.position.copy(p).add(new THREE.Vector3(rand(-0.6, 0.6), rand(0, 0.7), rand(-0.6, 0.6)));
-      s.scale.setScalar(size * rand(0.6, 1.3));
-      this.scene.add(s);
-      objs.push(s);
-      vels.push(new THREE.Vector3(rand(-0.9, 0.9), rand(0.5, 1.7), rand(-0.9, 0.9)));
-    }
-    this.fx.push({ objs, mat, life: 1.2, max: 1.2, vels, grow: size * 1.5, gravity: -1.2, maxOpacity: 0.55 });
-  }
-
   private addImpact(p: THREE.Vector3) {
     const n = nearestSurfaceNormal(p);
     const m = this.impacts[this.impactIdx++ % this.impacts.length];
@@ -1799,6 +1808,8 @@ export class Game {
     m.position.copy(p).addScaledVector(n, 0.015);
     m.quaternion.setFromUnitVectors(new THREE.Vector3(0, 0, 1), n);
     m.scale.setScalar(0.17 + Math.random() * 0.09);
+    // surface dust kicked off the wall, biased along the normal
+    this.smoke.spawnImpact(p, n);
   }
 
   private addScorch(p: THREE.Vector3) {
@@ -1913,6 +1924,9 @@ export class Game {
       this.vmSupport.rotation.set(0.3 + dip * 0.45, -0.5 + dip * 0.2, dip * 0.2);
     }
 
+    /* ---- atmosphere: sky, air and the particle layer ---- */
+    this.updateAtmosphere();
+
     if (this.postActive && this.post && !this.post.failed) {
       this.postActive = this.post.render(this.dt);
     }
@@ -1923,6 +1937,114 @@ export class Game {
       this.renderer.clearDepth();
       this.renderer.render(this.vmScene, this.vmCamera);
     }
+  }
+
+  /**
+   * Per frame atmosphere step: move the sky dome with the camera, advect the
+   * particle fields with the wind and hand the live weather to the pipeline.
+   */
+  private updateAtmosphere() {
+    const look = this.atmo.look;
+    const cam = this.camera.position;
+    const t = this.time;
+
+    this.dome?.update(t, {
+      haze: look.haze,
+      cloud: look.cloud,
+      sunI: look.sunI,
+      zenith: look.zenith,
+      horizon: look.horizon,
+      ground: look.ground,
+      sunColor: look.sunColor,
+      detail: this.settings.quality === "low" ? 0 : 1,
+    }, this.camera);
+
+    // the gun is lit by the same sky as the world; keep the two in step
+    this.vmScene.environmentIntensity = 0.85 * look.env;
+
+    const buf = this.renderer.getDrawingBufferSize(SIZE_TMP);
+    const projScale = 0.5 * buf.y * this.camera.projectionMatrix.elements[5];
+
+    // wind in metres/second, shared by every particle layer
+    const strength = 0.8 + wind.gust * 1.15;
+    WIND_TMP.copy(wind.dir).multiplyScalar(strength);
+
+    this.dust?.update({
+      time: t,
+      camPos: cam,
+      wind: WIND_TMP,
+      sunDir: SUN_DIR,
+      projScale,
+      density: 0.3 + look.dust * 0.7,
+      alpha: 0.42 + 0.16 * look.haze,
+    });
+
+    if (this.mist) {
+      MIST_TMP.copy(WIND_TMP).multiplyScalar(0.4);
+      this.mist.update({ time: t, camPos: cam, wind: MIST_TMP, alpha: 0.035 + 0.045 * look.haze });
+    }
+    if (this.debris) {
+      DEBRIS_TMP.copy(WIND_TMP).multiplyScalar(1.25);
+      this.debris.update({ time: t, camPos: cam, wind: DEBRIS_TMP });
+    }
+    SMOKE_TMP.copy(WIND_TMP).multiplyScalar(0.5);
+    this.smoke.update(this.dt, SMOKE_TMP, projScale, 0.66);
+
+    this.post?.setLook({
+      fogColor: look.fogColor,
+      sunHaze: look.sunHaze,
+      sunDir: SUN_DIR,
+      air: look.air,
+      airNear: Math.max(18, look.fogNear * 0.45),
+      airFar: look.fogFar * 0.95,
+      heightFalloff: 0.055 * (1 - look.haze * 0.45),
+      ray: look.ray,
+      sat: look.sat,
+      tint: look.tint,
+      vignette: look.vignette,
+      contrast: look.contrast,
+    });
+  }
+
+  /** build the ambient particle layers for a quality tier */
+  private setupParticles(q: string) {
+    if (this.particleTier === q) return;
+    this.particleTier = q;
+    if (this.dust) {
+      this.scene.remove(this.dust.points);
+      this.dust.dispose();
+      this.dust = null;
+    }
+    if (this.mist) {
+      this.scene.remove(this.mist.mesh);
+      this.mist.dispose();
+      this.mist = null;
+    }
+    if (this.debris) {
+      this.scene.remove(this.debris.mesh);
+      this.debris.dispose();
+      this.debris = null;
+    }
+
+    const cfg = {
+      low: { dust: 240, mist: 12, debris: 10 },
+      medium: { dust: 620, mist: 20, debris: 20 },
+      high: { dust: 1100, mist: 28, debris: 32 },
+      ultra: { dust: 1600, mist: 38, debris: 44 },
+    }[q] ?? { dust: 1100, mist: 28, debris: 32 };
+
+    this.dust = new AirDust(cfg.dust, 26);
+    this.mist = new BillboardField({
+      count: cfg.mist, box: 62, ySpan: 3.2, minSize: 3.4, maxSize: 8.5,
+      color: 0xd6ccb6, alpha: 0.05, shape: 0,
+    });
+    this.debris = new BillboardField({
+      count: cfg.debris, box: 34, ySpan: 7.5, minSize: 0.05, maxSize: 0.13,
+      color: 0xd8c8a0, alpha: 0.6, aspect: 0.45, flutter: 1, shape: 1,
+    });
+    this.scene.add(this.dust.points);
+    this.scene.add(this.mist.mesh);
+    this.scene.add(this.debris.mesh);
   }
 
   private showBanner(title: string, sub: string) {
@@ -1971,6 +2093,12 @@ export class Game {
     this.post?.dispose();
     this.post = null;
     this.skyEnv?.dispose();
+    this.dome?.dispose();
+    this.dome = null;
+    this.dust?.dispose();
+    this.mist?.dispose();
+    this.debris?.dispose();
+    this.smoke?.dispose();
     this.scene.traverse((o) => {
       const m = o as THREE.Mesh;
       m.geometry?.dispose?.();

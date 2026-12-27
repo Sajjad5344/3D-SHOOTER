@@ -86,12 +86,20 @@ export const windUniforms = {
   uWindDir: { value: new THREE.Vector2(0.86, 0.5) },
 };
 
-export const wind = { time: 0, gust: 1, dir: new THREE.Vector2(0.86, 0.5) };
+export const wind = {
+  time: 0,
+  gust: 1,
+  /** weather multiplier: 1 = calm, >1 = gust front (see atmosphere.ts) */
+  scale: 1,
+  dir: new THREE.Vector2(0.86, 0.5),
+};
 
 export function updateWind(dt: number) {
   wind.time += dt;
-  // slow breathing gust + occasional stronger sweep
-  const g = 0.55 + 0.45 * (0.5 + 0.5 * noise1(wind.time * 0.19, 3)) + 0.35 * Math.max(0, noise1(wind.time * 0.061, 11));
+  // slow breathing gust + occasional stronger sweep, scaled by the weather
+  const base =
+    0.55 + 0.45 * (0.5 + 0.5 * noise1(wind.time * 0.19, 3)) + 0.35 * Math.max(0, noise1(wind.time * 0.061, 11));
+  const g = base * wind.scale;
   wind.gust = g;
   wind.dir.set(
     0.86 + noise1(wind.time * 0.05, 21) * 0.18,

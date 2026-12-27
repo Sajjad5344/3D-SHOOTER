@@ -73,6 +73,74 @@ rig, and the world stayed at ~51 static meshes thanks to the merged batching.
 
 ---
 
+## Atmosphere, weather and particles — `atmosphere.ts`, `particles.ts`, `sky.ts`
+
+The basin the game is set in has its own air. A single atmosphere model
+(`Atmosphere`) owns the live state — haze loading, wind strength, sun colour and
+intensity, fog distances, exposure, grade tint, cloud cover — and every other
+system reads from it, so the sky, the dust, the shadows and the colour grade can
+never drift out of agreement.
+
+### Weather
+Three states cycle slowly and blend over ~10 s with frame-rate independent
+damping:
+
+| state | air | sun | fog far | wind | what it looks like |
+| --- | --- | --- | --- | --- | --- |
+| `clear` | thin, cool | 3.4 lux, warm white | 305 m | calm | crisp desert morning, long visibility |
+| `haze` | warm dust haze | 2.95 lux, amber | 215 m | light | horizon packed in, softer shadows |
+| `dust` | thick, gusty | 2.35 lux, ochre | 168 m | gust front | sand moving in the light, low sun |
+
+Fog never closes in past ~160 m, which is well beyond the playable area, so
+visibility never becomes a gameplay problem. Even in `clear` the world breathes:
+a slow multi-period wobble moves the sun strength, exposure and hemisphere fill,
+so no frame is a frozen snapshot.
+
+### Volumetric light and aerial depth
+* **God rays** (`post.ts`): the sky around the sun is masked, streaked radially in
+  two quarter-resolution blur passes and added back before bloom, so shafts pour
+  through palms, awnings and the wall. The effect fades out as the sun leaves the
+  frame and is disabled below `high`.
+* **Aerial perspective**: the composite pass reconstructs world position from the
+  depth buffer and blends a haze with a real exponential height falloff — thicker
+  in the basin, thin up high — scattering warm toward the sun. That is what gives
+  the far mesas their distance and keeps them in the same air as the near crates.
+* Fog colour and the sky's horizon are the same value, so geometry dissolves into
+  the horizon band instead of ending on a grey wall.
+
+### Sky
+The visible sky is a shader dome (`makeSkyDome`) that follows the camera: a
+compressed zenith-to-horizon gradient, a HDR sun disc with a Mie forward-scatter
+halo, and two layers of fbm clouds drifting at different speeds and lit from the
+sun side. Weather pushes its haze, coverage, zenith and horizon colours. The
+PMREM-filtered canvas sky is still what feeds image based lighting — one draw
+call for the backdrop, no cost in the IBL.
+
+### Particles
+All batched, all cheap:
+
+* **Air dust** — one `Points` draw call whose motion is evaluated entirely in the
+  vertex shader (wind advection + turbulence + modulo wrap inside a 26 m box that
+  follows the camera), with per-mote size, distance fade and extra brightness when
+  backlit by the sun.
+* **Ground mist** and **floating debris** — instanced camera-facing quads that
+  wrap around the player in the ground plane; the mist floats in a low 3 m band at
+  3-8 m across, the debris tumbles and foreshortens like paper or dry leaves.
+* **Smoke** — a single pooled point buffer with per-particle lifetime, size
+  growth, buoyancy, wind drag, turbulence and a ragged soft edge. Muzzle puffs,
+  impact dust along the surface normal, explosion columns and footsteps all draw
+  from it, so a firefight costs one draw call instead of dozens of sprites.
+
+Everything is trimmed by quality tier (240-1600 dust motes, no clouds on `low`,
+god rays and SMAA on `high`/`ultra`).
+
+### Colour grade
+The grade pass adds a soft S-curve, cool shadows / warm highlights, a weather
+driven saturation and tint, and a gentle vignette — so a dust front actually
+desaturates and warms the frame, not just the fog.
+
+---
+
 ## Real-time rendering pipeline — `src/game/post.ts`, `engine.ts`
 
 The frame is no longer drawn straight to the canvas. The scene (and then the
@@ -84,13 +152,17 @@ pass is either a three.js addon that ships with the library or a shader in
 
 ```
 scene + viewmodel → HDR target (MSAA, depth texture)
-                  → SSAO (half res) → depth-aware blur → multiply back
-                  → SSR (ultra)
-                  → bloom
+                  → SSAO (half res) → depth-aware blur
+                  → composite: AO × scene, then aerial perspective
+                  → god rays (mask + 2 radial blurs, quarter res)
+                  → SSR (ultra) → bloom
                   → ACES tone map + sRGB (OutputPass)
-                  → grade (curve, split tone, vignette)
+                  → grade (curve, split tone, tint, vignette)
                   → SMAA / FXAA → canvas
 ```
+
+The atmosphere that feeds the composite and the grade is described in
+[Atmosphere, weather and particles](#atmosphere-weather-and-particles--atmosphereparticlesptsskyts).
 
 ### Screen space ambient occlusion
 A custom 16-sample hemisphere kernel in `AO_FRAG`: view-space normals are
@@ -140,14 +212,13 @@ second specular lobe:
   in the 2.6–3.2 range and bloom for free. All of it is cached and shared, so
   the shader program count stays at one variant per material type.
 
-### Lighting and atmosphere
-A warm key sun (3.4 intensity, PCF soft shadows with a per-tier radius), a
-sky/ground hemisphere fill, a cool sky-side rim light that separates
-silhouettes from the background, and a PMREM environment map for image based
-ambient. Dynamic lights use physical decay (`PointLight(…, distance 16,
-decay 2)`), the fog colour is now exported from `sky.ts` (`HORIZON`) and is the
-exact haze colour of the painted sky, so distant geometry dissolves into the
-horizon instead of ending on a mismatched grey band.
+### Lighting
+A warm key sun (PCF soft shadows with a per-tier radius), a sky/ground
+hemisphere fill, a cool sky-side rim light that separates silhouettes from the
+background, and a PMREM environment map for image based ambient. Dynamic lights
+use physical decay (`PointLight(…, distance 16, decay 2)`). Sun colour and
+intensity, fill, environment intensity and exposure are driven by the weather
+model in `atmosphere.ts`, so the lighting changes with the air.
 
 ### Cost and fallbacks
 | preset | HDR chain | SSAO | SSR | bloom | grade | AA | shadow map |
