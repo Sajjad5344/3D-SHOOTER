@@ -401,14 +401,29 @@ material albedo, no engine lighting) — see `tools/asset-render.mjs`.*
   precision rifles (slim forward-scout with folded bipod, thumbhole magnum with
   fluted barrel and muzzle brake, and a long DMR with side rail and curved
   20-round magazine).
-* **Soldiers** are assembled in the layers real kit is worn in: trousers with
-  knee-pad straps, boots with laces and toe caps, belt and pouches, plate carrier
-  over the torso with cummerbund and shoulder straps, radio and antenna,
-  helmet with brim, side rails and goggles on the lens, a bolster pack, and
-  gloved hands with individual fingers that close on the weapon. The head is
-  modelled with brow, cheekbones, nose, mouth, jaw and neck; the body is 5,964
-  triangles across 18 meshes (six materials: team fabric, trousers, nylon gear,
-  leather, skin, goggles) versus 2,010 triangles before the pass.
+* **Soldiers** — two characters, one rig (`makeSoldier(color, name, scale, variant)`).
+  Geometry is cached per variant only, so every player of the same variant
+  shares the same buffers; the team colour lives in the material.
+  * `"mp"` — the standard multiplayer soldier, shared by every player: olive
+    field shirt with collar, placket and chest pockets, webbing vest with
+    magazine/radio/admin pouches and MOLLE rows, compact assault pack with a
+    bedroll on top, netted steel helmet with a rolled rim and camo band, chin
+    strap and ear cups, cream leather boots with laces and dark soles, bare
+    hands with a wristwatch. Teams are told apart by a coloured armband and the
+    name plate — never by a different body. **21 meshes / 7,536 triangles.**
+  * `"infinite"` — the survival raider: sand field jacket with the sleeves
+    rolled to the elbow (bare forearms, leather wrist wraps), shemagh pulled over
+    the mouth and knotted at the throat with a tail down the chest, short hair,
+    black plate carrier with a shingle pouch and radio over the jacket, sand
+    trousers, drop-leg holster, gaiters, dusty boots and a bedroll on the pack.
+    **23 meshes / 7,112 triangles.** (was 2,010 triangles before the pass)
+  * Both share the head model: brow, cheekbones, nose, mouth, jaw, eyes, ears and
+    neck, and both keep the exact joint positions the animation solver drives,
+    so `soldierPose()`, the hit boxes and the weapon holder are untouched.
+
+  ![character variants](docs/characters.png)
+  ![character close-ups](docs/characters-detail.png)
+  ![characters in the map](docs/characters-ingame.png)
 * **Material separation** is the point of the exercise: skin is a dielectric
   with a pore normal map and a warm sheen stand-in for subsurface scatter;
   cordura has a woven normal + packed roughness/metalness map; leather is
@@ -427,7 +442,11 @@ material albedo, no engine lighting) — see `tools/asset-render.mjs`.*
 
 #### Reproducing the preview
 `tools/asset-render.mjs` is a dependency-free software rasteriser (perspective
-projection + z-buffer + lambert/rim shading) that walks the real merged meshes.
+projection + z-buffer + lambert/rim shading) that walks the real merged meshes:
+soldiers posed through `soldierPose()`, weapons through `makeWeapon()`, and the
+environment through `buildMap()`. It writes `docs/characters.png`,
+`docs/characters-detail.png`, `docs/characters-ingame.png` and
+`docs/assets-preview.png`.
 It is a development tool only and is not part of the bundle:
 ```
 npx esbuild tools/asset-render.mjs --bundle --format=esm --platform=node \

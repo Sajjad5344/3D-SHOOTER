@@ -472,7 +472,9 @@ export class Game {
       anim: newAnim(), lookAt: null,
     };
     if (!isMe) {
-      a.parts = makeSoldier(TEAM_COLORS[r.team] ?? 0x888888, r.name);
+      /* every multiplayer player is the same character; the team colour is
+         carried by the armband and the name plate, not by a different body */
+      a.parts = makeSoldier(TEAM_COLORS[r.team] ?? 0x888888, r.name, 1, "mp");
       this.scene.add(a.parts.group);
       const [x, z] = SPAWNS[r.team][0];
       a.pos.set(x, 0, z);
@@ -1575,7 +1577,8 @@ export class Game {
     const list = far.length ? far : ENEMY_SPAWNS;
     const [x, z] = list[Math.floor(Math.random() * list.length)];
     const id = "e" + this.enemySeq++;
-    const parts = makeSoldier(T.color, undefined, T.scale);
+    /* survival enemies use the infinite-mode variant */
+    const parts = makeSoldier(T.color, undefined, T.scale, "infinite");
     parts.setWeapon(T.weapon);
     this.scene.add(parts.group);
     const hp = Math.round(T.hp * (1 + 0.14 * (w - 1)));
