@@ -262,6 +262,7 @@ uniform float uVignette;
 uniform float uContrast;
 uniform float uSat;
 uniform vec3 uTint;
+uniform float uGradeAmount; // 0 = colour grade off (lens / grain still work)
 uniform float uCA;        // chromatic aberration in uv units
 uniform float uGrain;
 uniform float uTime;
@@ -291,10 +292,12 @@ void main() {
   c += uFlash * vec3(0.05, 0.035, 0.012);
 
   float luma = dot(c, vec3(0.2126, 0.7152, 0.0722));
-  // split tone: cool shadows, warm highlights
-  c *= mix(vec3(0.96, 0.99, 1.05), vec3(1.04, 1.005, 0.955), clamp(luma, 0.0, 1.0));
-  // weather grade: saturation and a tint that follows the dust loading
-  c = mix(vec3(dot(c, vec3(0.2126, 0.7152, 0.0722))), c, uSat) * uTint;
+  if (uGradeAmount > 0.001) {
+    // split tone: cool shadows, warm highlights
+    c *= mix(vec3(0.96, 0.99, 1.05), vec3(1.04, 1.005, 0.955), clamp(luma, 0.0, 1.0));
+    // weather grade: saturation and a tint that follows the dust loading
+    c = mix(vec3(dot(c, vec3(0.2126, 0.7152, 0.0722))), c, uSat) * uTint;
+  }
   // damage: push the frame toward a hot red wash
   if (uImpact > 0.001) {
     float l = dot(c, vec3(0.2126, 0.7152, 0.0722));
@@ -823,6 +826,7 @@ export class Post {
         uContrast: { value: 0.2 },
         uSat: { value: 1 },
         uTint: { value: new THREE.Color(0xffffff) },
+        uGradeAmount: { value: 1 },
         uCA: { value: 0.0022 },
         uGrain: { value: 0.3 },
         uTime: { value: 0 },
@@ -904,6 +908,7 @@ export class Post {
     u.uCA.value = fx.lens ? 0.0024 : 0;
     (u.uGrain.value as number) = fx.grain;
     (u.uContrast.value as number) = fx.grade ? (this.quality === "ultra" ? 0.22 : 0.19) : 0;
+    (u.uGradeAmount.value as number) = fx.grade ? 1 : 0;
 
     // dof radius in pixels -> uv, refreshed here because it depends on amount
     const blurPx = 2 + fx.dof * 6;
